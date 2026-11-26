@@ -1,7 +1,7 @@
 [project]
 name = "superdpi"
-version = "0.1.0"
-description = "Add your description here"
+version = "1.0.0"
+description = "Smart auto-pilot DPI bypass and fragmented-TLS DoH resolver for Turkish ISPs (Windows)"
 authors = [
     { name = "SuperDPI-Turkey contributors" }
 ]
