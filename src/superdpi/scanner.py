@@ -63,7 +63,7 @@ def probe_https_sni(
         try:
             with httpx.Client(
                 proxy=proxy_url,
-                timeout=httpx.Timeout(timeout, connect=2.5),
+                timeout=httpx.Timeout(timeout, connect=min(timeout, 5.5)),
                 follow_redirects=False,
                 verify=True,
             ) as client:

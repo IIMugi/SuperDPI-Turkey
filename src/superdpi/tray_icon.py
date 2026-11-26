@@ -65,6 +65,13 @@ class TrayController:
         self._on_quit = on_quit
         self._icon: Optional[pystray.Icon] = None
         self._thread: Optional[threading.Thread] = None
+        self._last_state: Optional[tuple[bool, bool, str]] = None
+        self._icon_cache = {
+            (False, False): create_shield_icon(active=False, scanning=False),
+            (True, False): create_shield_icon(active=True, scanning=False),
+            (False, True): create_shield_icon(active=False, scanning=True),
+            (True, True): create_shield_icon(active=True, scanning=True),
+        }
 
     def start(self) -> None:
         if self._icon is not None:
@@ -88,14 +95,18 @@ class TrayController:
     def update_state(self, active: bool, scanning: bool = False, subtitle: str = "") -> None:
         if self._icon is None:
             return
+        state_key = (active, scanning, subtitle)
+        if self._last_state == state_key:
+            return
+        self._last_state = state_key
         try:
-            self._icon.icon = create_shield_icon(active=active, scanning=scanning)
+            self._icon.icon = self._icon_cache[(active, scanning)]
             if scanning:
-                self._icon.title = "SuperDPI Hybrid — Strateji Taranıyor..."
+                self._icon.title = "SuperDPI-Turkey — Strateji Taranıyor..."
             elif active:
-                self._icon.title = f"SuperDPI Hybrid — AKTİF ({subtitle})"[:120]
+                self._icon.title = f"SuperDPI-Turkey — AKTİF ({subtitle})"[:120]
             else:
-                self._icon.title = "SuperDPI Hybrid — Devre Dışı"
+                self._icon.title = "SuperDPI-Turkey — Devre Dışı"
         except Exception:
             pass
 

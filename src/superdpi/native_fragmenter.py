@@ -141,13 +141,18 @@ class LearnedDomainStore:
     def save(self) -> None:
         with self._lock:
             payload = dict(self._routes)
-        try:
-            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            LEARNED_DOMAINS_FILE.write_text(
-                json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
-        except Exception:
-            pass
+
+        def _write_disk() -> None:
+            try:
+                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                LEARNED_DOMAINS_FILE.write_text(
+                    json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+            except Exception:
+                pass
+
+        # Asenkron ağ döngüsünü (event loop) disk yazımıyla ASLA bloklama!
+        threading.Thread(target=_write_disk, daemon=True).start()
 
     def get_strategy(self, host: str) -> Optional[str]:
         h = host.strip().lower().rstrip(".")
@@ -214,7 +219,52 @@ class WindowsSystemProxyHelper:
     _ctrl_handler_ref = None
 
     @classmethod
-    def build_pac_script(cls, host: str = "127.0.0.1", port: int = 8881) -> bytes:
+    def build_pac_script(
+        cls,
+        host: str = "127.0.0.1",
+        port: int = 8881,
+        extra_direct_domains: Optional[Set[str]] = None,
+    ) -> bytes:
+        # Yüksek bant genişlikli hız testi, video CDN ve Türkiye siteleri Python proxy'ye HİÇ girmeden
+        # %100 donanım hızıyla doğrudan (DIRECT) çıkar -> %0 CPU kullanımı, 0 kasma!
+        direct_Check = [
+            "*.local",
+            "*.gov.tr",
+            "*.edu.tr",
+            "*.com.tr",
+            "*.net.tr",
+            "*.org.tr",
+            "*.bel.tr",
+            "*instagram.com",
+            "*.cdninstagram.com",
+            "*.fbcdn.net",
+            "*facebook.com",
+            "*whatsapp.com",
+            "*youtube.com",
+            "*.googlevideo.com",
+            "*.ytimg.com",
+            "*google.com",
+            "*.gstatic.com",
+            "*.googleapis.com",
+            "*speedtest.net",
+            "*.ooklaserver.net",
+            "*hizinitestet.com",
+            "*fast.com",
+            "*.nflxvideo.net",
+            "*netflix.com",
+            "*steampowered.com",
+            "*.steamserver.net",
+            "*twitch.tv",
+            "*.ttvnw.net",
+            "*chatgpt.com",
+            "*openai.com",
+        ]
+        conds = " ||\n      ".join(f"shExpMatch(host, '{pat}')" for pat in direct_Check)
+        learned_map = ""
+        if extra_direct_domains:
+            items = ",".join(f"'{d}':1" for d in sorted(extra_direct_domains)[:300])
+            learned_map = f"  var directMap = {{{items}}};\n  if (directMap[host]) return 'DIRECT';\n"
+
         pac = (
             "function FindProxyForURL(url, host) {\n"
             "  host = host.toLowerCase();\n"
@@ -223,16 +273,11 @@ class WindowsSystemProxyHelper:
             "      shExpMatch(host, '127.*') ||\n"
             "      shExpMatch(host, '10.*') ||\n"
             "      shExpMatch(host, '192.168.*') ||\n"
-            "      shExpMatch(host, '*.local') ||\n"
-            "      shExpMatch(host, '*.gov.tr') ||\n"
-            "      shExpMatch(host, '*.edu.tr') ||\n"
-            "      shExpMatch(host, 'instagram.com') ||\n"
-            "      shExpMatch(host, '*.instagram.com') ||\n"
-            "      shExpMatch(host, '*.cdninstagram.com') ||\n"
-            "      shExpMatch(host, '*.fbcdn.net')) {\n"
+            f"      {conds}) {{\n"
             "    return 'DIRECT';\n"
             "  }\n"
-            f"  return 'PROXY {host}:{port}; DIRECT';\n"
+            + learned_map
+            + f"  return 'PROXY {host}:{port}; DIRECT';\n"
             "}\n"
         )
         return pac.encode("utf-8")
@@ -575,40 +620,44 @@ class NativeSNIFragmenterProxy:
                     return res
 
             t0 = time.perf_counter()
-            # 1) Önce NORMAL İNTERNET (DIRECT) dene — engelli değilse hiç dokunma!
+            # DoH çözümlemesini arka planda paralel başlat (DIRECT takılırsa 0ms bekleme kazandırır!)
+            doh_task = asyncio.create_task(self._resolve_doh(target_host))
+
+            # 1) Önce NORMAL İNTERNET (DIRECT) dene (0.65 sn hızlı kontrol — engelli değilse dokunma!)
             res_direct = await self._try_upstream_tls(
-                target_host, target_port, client_hello, STRATEGY_DIRECT, timeout=1.15
+                target_host, target_port, client_hello, STRATEGY_DIRECT, timeout=0.65
             )
             if res_direct is not None:
+                doh_task.cancel()
                 ms = int((time.perf_counter() - t0) * 1000)
                 self.store.record_strategy(target_host, STRATEGY_DIRECT)
                 self._log(f"[Oto-Pilot] {base} -> Açık (Normal İnternet, {ms} ms — Dokunulmadı)")
                 return res_direct
 
-            # Normal bağlantı başarısız! Gerçek IP'yi şifreli DoH ile çöz:
-            doh_ip = await self._resolve_doh(target_host)
+            # Normal bağlantı başarısız! Paralel çözülen gerçek DoH IP'sini hemen al:
+            doh_ip = await doh_task
 
-            # 2) Hızlı 3-Parça SNI Bölme (GoodbyeDPI tarzı düşük gecikmeli mod)
-            t1 = time.perf_counter()
-            res_fast = await self._try_upstream_tls(
-                doh_ip, target_port, client_hello, STRATEGY_SPLIT_FAST, timeout=1.6
-            )
-            if res_fast is not None:
-                ms = int((time.perf_counter() - t1) * 1000)
-                self.store.record_strategy(target_host, STRATEGY_SPLIT_FAST)
-                self._log(f"[Oto-Pilot] {base} -> ENGEL AŞILDI! (Hızlı SNI Bölme seçildi, {ms} ms)")
-                return res_fast
-
-            # 3) Derin 2-Bayt Mikro-Parçalama (Superonline Katı DPI Taşırma modu)
+            # 2) Doğrudan garantili 2-Bayt Mikro-Parçalama ile aç (1.6sn'lik ara zaman aşımını tamamen ortadan kaldırır!)
             t2 = time.perf_counter()
             res_micro = await self._try_upstream_tls(
-                doh_ip, target_port, client_hello, STRATEGY_MICRO_2B, timeout=4.5
+                doh_ip, target_port, client_hello, STRATEGY_MICRO_2B, timeout=3.8
             )
             if res_micro is not None:
                 ms = int((time.perf_counter() - t2) * 1000)
                 self.store.record_strategy(target_host, STRATEGY_MICRO_2B)
-                self._log(f"[Oto-Pilot] {base} -> KATI ENGEL AŞILDI! (2-Bayt Mikro-Parçalama seçildi, {ms} ms)")
+                self._log(f"[Oto-Pilot] {base} -> ENGEL AŞILDI! (2-Bayt Mikro-Parçalama, {ms} ms)")
                 return res_micro
+
+            # 3) Yedek: Hızlı 3-Parça SNI Bölme
+            t1 = time.perf_counter()
+            res_fast = await self._try_upstream_tls(
+                doh_ip, target_port, client_hello, STRATEGY_SPLIT_FAST, timeout=1.8
+            )
+            if res_fast is not None:
+                ms = int((time.perf_counter() - t1) * 1000)
+                self.store.record_strategy(target_host, STRATEGY_SPLIT_FAST)
+                self._log(f"[Oto-Pilot] {base} -> ENGEL AŞILDI! (Hızlı SNI Bölme, {ms} ms)")
+                return res_fast
 
             return None
 
@@ -643,7 +692,12 @@ class NativeSNIFragmenterProxy:
 
             # Yerel PAC otomatik yapılandırma dosyası isteği (http://127.0.0.1:8881/proxy.pac)
             if method == "GET" and (target == "/proxy.pac" or target.endswith("/proxy.pac")):
-                pac_body = WindowsSystemProxyHelper.build_pac_script(self.host, self.port)
+                learned_direct = {
+                    k for k, v in self.store.summary_dict().items() if v == STRATEGY_DIRECT
+                }
+                pac_body = WindowsSystemProxyHelper.build_pac_script(
+                    self.host, self.port, extra_direct_domains=learned_direct
+                )
                 resp_hdr = (
                     b"HTTP/1.1 200 OK\r\n"
                     b"Content-Type: application/x-ns-proxy-autoconfig\r\n"

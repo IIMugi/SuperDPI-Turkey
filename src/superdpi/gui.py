@@ -90,6 +90,10 @@ class SuperDPIApp(ctk.CTk):
         self._profile_score_labels: Dict[str, ctk.CTkLabel] = {}
         self._site_pills_frame: Optional[ctk.CTkFrame] = None
         self._learned_scroll: Optional[ctk.CTkScrollableFrame] = None
+        self._learned_rows: Dict[str, tuple[ctk.CTkFrame, ctk.CTkLabel, str]] = {}
+        self._learned_empty_lbl: Optional[ctk.CTkLabel] = None
+        self._learned_debounce_pending = False
+        self._last_banner_state: Optional[tuple[bool, str]] = None
 
         self._build_layout()
         self.protocol("WM_DELETE_WINDOW", self._on_close_window)
@@ -122,7 +126,18 @@ class SuperDPIApp(ctk.CTk):
         ts = time.strftime("%H:%M:%S")
         self._post_ui(lambda: self._append_log(f"[{ts}] {msg}"))
         if "[Oto-Pilot]" in msg:
-            self._post_ui(self._render_learned_table)
+            self._post_ui(self._schedule_learned_refresh)
+
+    def _schedule_learned_refresh(self) -> None:
+        if self._learned_debounce_pending:
+            return
+        self._learned_debounce_pending = True
+
+        def _fire() -> None:
+            self._learned_debounce_pending = False
+            self._render_learned_table()
+
+        self.after(650, _fire)
 
     def _drain_ui_queue(self) -> None:
         try:
@@ -399,8 +414,6 @@ class SuperDPIApp(ctk.CTk):
     def _render_learned_table(self) -> None:
         if self._learned_scroll is None:
             return
-        for w in self._learned_scroll.winfo_children():
-            w.destroy()
 
         routes = self._current_store().summary_dict()
         n_direct = sum(1 for v in routes.values() if v == STRATEGY_DIRECT)
@@ -413,23 +426,44 @@ class SuperDPIApp(ctk.CTk):
             )
         )
 
+        # Silinmiş satırları temizle (tüm tabloyu yıkmadan artımlı güncelleme -> %0 arayüz takılması!)
+        for existing_dom in list(self._learned_rows.keys()):
+            if existing_dom not in routes:
+                row_frame, _badge, _old_s = self._learned_rows.pop(existing_dom)
+                row_frame.destroy()
+
         if not routes:
-            ctk.CTkLabel(
-                self._learned_scroll,
-                text=(
-                    "Henüz öğrenilen site kaydı yok.\n"
-                    "'Başlat' butonuna basıp tarayıcıda sitelere girdikçe Oto-Pilot hangi sitenin normal, "
-                    "hangisinin engelli olduğunu burada canlı listeler."
-                ),
-                font=ctk.CTkFont(size=12),
-                text_color="#94A3B8",
-                justify="center",
-            ).grid(row=0, column=0, padx=20, pady=36)
+            if self._learned_empty_lbl is None:
+                self._learned_empty_lbl = ctk.CTkLabel(
+                    self._learned_scroll,
+                    text=(
+                        "Henüz öğrenilen site kaydı yok.\n"
+                        "'Başlat' butonuna basıp tarayıcıda sitelere girdikçe Oto-Pilot hangi sitenin normal, "
+                        "hangisinin engelli olduğunu burada canlı listeler."
+                    ),
+                    font=ctk.CTkFont(size=12),
+                    text_color="#94A3B8",
+                    justify="center",
+                )
+                self._learned_empty_lbl.grid(row=0, column=0, padx=20, pady=36)
             return
 
-        # Engelli siteleri üstte, normal siteleri altta sırala
+        if self._learned_empty_lbl is not None:
+            self._learned_empty_lbl.destroy()
+            self._learned_empty_lbl = None
+
         sorted_items = sorted(routes.items(), key=lambda kv: (kv[1] == STRATEGY_DIRECT, kv[0]))
         for idx, (dom, strat) in enumerate(sorted_items):
+            lbl_txt, lbl_col = STRATEGY_LABELS.get(strat, (strat, "#64748B"))
+            cached = self._learned_rows.get(dom)
+            if cached is not None:
+                row, badge_lbl, old_strat = cached
+                if old_strat != strat:
+                    badge_lbl.configure(text=lbl_txt, fg_color=lbl_col)
+                    self._learned_rows[dom] = (row, badge_lbl, strat)
+                row.grid(row=idx, column=0, padx=6, pady=4, sticky="ew")
+                continue
+
             row = ctk.CTkFrame(self._learned_scroll, fg_color="#1E293B", corner_radius=8)
             row.grid(row=idx, column=0, padx=6, pady=4, sticky="ew")
             row.grid_columnconfigure(0, weight=1)
@@ -441,8 +475,7 @@ class SuperDPIApp(ctk.CTk):
                 text_color="#F1F5F9",
             ).grid(row=0, column=0, padx=12, pady=7, sticky="w")
 
-            lbl_txt, lbl_col = STRATEGY_LABELS.get(strat, (strat, "#64748B"))
-            ctk.CTkLabel(
+            badge_lbl = ctk.CTkLabel(
                 row,
                 text=lbl_txt,
                 fg_color=lbl_col,
@@ -451,9 +484,9 @@ class SuperDPIApp(ctk.CTk):
                 padx=10,
                 pady=3,
                 font=ctk.CTkFont(size=11, weight="bold"),
-            ).grid(row=0, column=1, padx=8, pady=7)
+            )
+            badge_lbl.grid(row=0, column=1, padx=8, pady=7)
 
-            # Hızlı kural değiştirme butonları
             ctk.CTkButton(
                 row,
                 text="Normal",
@@ -497,6 +530,8 @@ class SuperDPIApp(ctk.CTk):
                 font=ctk.CTkFont(size=11),
                 command=lambda d=dom: self._delete_domain_rule(d),
             ).grid(row=0, column=5, padx=(2, 10), pady=7)
+
+            self._learned_rows[dom] = (row, badge_lbl, strat)
 
     def _on_add_manual_rule(self) -> None:
         raw = self.rule_domain_entry.get().strip().lower()
@@ -928,6 +963,10 @@ class SuperDPIApp(ctk.CTk):
     def _append_log(self, line: str) -> None:
         self.log_box.configure(state="normal")
         self.log_box.insert("end", line + "\n")
+        # Uzun kullanımda bellek/arayüz şişmesini önlemek için son 300 satırı tut
+        line_count = int(self.log_box.index("end-1c").split(".")[0])
+        if line_count > 300:
+            self.log_box.delete("1.0", f"{line_count - 250}.0")
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
@@ -957,6 +996,10 @@ class SuperDPIApp(ctk.CTk):
             return
         running = self.engine.is_running
         prof = self.engine.active_profile or get_profile(self.settings.active_profile_id)
+        banner_key = (running, prof.id)
+        if self._last_banner_state == banner_key:
+            return
+        self._last_banner_state = banner_key
         if running:
             self.status_dot.configure(text="● AKTİF — KORUMA AÇIK", text_color="#10B981")
             self.toggle_btn.configure(text="■ DURDUR", fg_color="#EF4444", hover_color="#DC2626")
