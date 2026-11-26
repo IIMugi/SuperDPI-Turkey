@@ -1,0 +1,28 @@
+[project]
+name = "superdpi"
+version = "0.1.0"
+description = "Add your description here"
+authors = [
+    { name = "SuperDPI-Turkey contributors" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "customtkinter>=6.0.0",
+    "dnspython>=2.9.2",
+    "httpx>=0.28.1",
+    "pillow>=13.0.0",
+    "pystray>=0.19.5",
+]
+
+[project.scripts]
+superdpi = "superdpi:main"
+
+[build-system]
+requires = ["uv_build>=0.11.19,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+    "pytest>=9.2.0",
+]
