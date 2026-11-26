@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List
 
-from superdpi import CONFIG_DIR, GOODBYEDPI_DIR, ZAPRET_DIR
+from superdpi import CONFIG_DIR, GOODBYEDPI_DIR, ZAPRET_DIR, ensure_auto_blocked_file
 
 SUPERONLINE_DNSREDIR_443 = [
     "--dns-addr",
@@ -61,8 +61,7 @@ def _ensure_hostlist_files() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     if not SAFE_HOSTS_PATH.exists():
         SAFE_HOSTS_PATH.write_text("instagram.com\ncdninstagram.com\nfbcdn.net\nyoutube.com\ngoogle.com\n", encoding="utf-8")
-    if not AUTO_BLOCKED_PATH.exists():
-        AUTO_BLOCKED_PATH.write_text("discord.com\nroblox.com\npornhub.com\nphncdn.com\nwattpad.com\npastebin.com\n", encoding="utf-8")
+    ensure_auto_blocked_file(AUTO_BLOCKED_PATH)
 
 
 def _zapret_udp_companion_spec() -> CommandSpec:

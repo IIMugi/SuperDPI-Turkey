@@ -17,3 +17,7 @@ engines/
 config/settings.json
 config/learned_domains.json
 config/dns_backup.json
+config/auto_blocked_hosts.txt
+
+# Yerel çalışma notları
+tasks/

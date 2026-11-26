@@ -12,7 +12,10 @@ Canlı Superonline hat analizi bulguları:
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
+import re
 import socket
 import socketserver
 import ssl
@@ -298,25 +301,34 @@ class DoHResolver:
             self._cache.clear()
 
 
-class LocalDoHForwarder:
-    """127.0.0.1:53 üzerinde dinleyip tüm Windows DNS sorgularını Şifreli Parçalı-DoH ile çözen yerel sunucu."""
+class _UDPServer6(socketserver.ThreadingUDPServer):
+    address_family = socket.AF_INET6
 
-    def __init__(self, doh: DoHResolver, bind_ip: str = "127.0.0.1", port: int = 53) -> None:
+
+class LocalDoHForwarder:
+    """127.0.0.1:53 (ve mümkünse [::1]:53) üzerinde dinleyip Windows DNS sorgularını Şifreli Parçalı-DoH ile çözer."""
+
+    def __init__(self, doh: DoHResolver, bind_ip: str = "127.0.0.1", port: int = 53, bind_ipv6: bool = False) -> None:
         self.doh = doh
         self.bind_ip = bind_ip
         self.port = port
-        self._udp_server: Optional[socketserver.ThreadingUDPServer] = None
-        self._thread: Optional[threading.Thread] = None
+        self.bind_ipv6 = bind_ipv6
+        self._servers: List[socketserver.ThreadingUDPServer] = []
         self._wire_cache: Dict[Tuple[bytes, int], Tuple[bytes, float]] = {}
 
     @property
+    def _udp_server(self) -> Optional[socketserver.ThreadingUDPServer]:
+        return self._servers[0] if self._servers else None
+
+    @property
     def is_running(self) -> bool:
-        return self._udp_server is not None
+        return bool(self._servers)
 
-    def start(self) -> Tuple[bool, str]:
-        if self._udp_server is not None:
-            return True, f"Yerel Şifreli DoH Sunucusu aktif ({self.bind_ip}:{self.port})."
+    @property
+    def ipv6_active(self) -> bool:
+        return len(self._servers) > 1
 
+    def _make_handler(self):
         outer = self
 
         class _Handler(socketserver.BaseRequestHandler):
@@ -328,33 +340,131 @@ class LocalDoHForwarder:
                 question_key = (data[12:], len(data))
                 now = time.monotonic()
                 cached = outer._wire_cache.get(question_key)
-                if cached and cached[1] > now:
-                    sock.sendto(txid + cached[0][2:], self.client_address)
-                    return
-                resp = outer.doh.resolve_wire(data)
-                if resp and len(resp) >= 12:
-                    outer._wire_cache[question_key] = (resp, now + 180.0)
-                    sock.sendto(txid + resp[2:], self.client_address)
+                try:
+                    if cached and cached[1] > now:
+                        sock.sendto(txid + cached[0][2:], self.client_address)
+                        return
+                    resp = outer.doh.resolve_wire(data)
+                    if resp and len(resp) >= 12:
+                        outer._wire_cache[question_key] = (resp, now + 180.0)
+                        sock.sendto(txid + resp[2:], self.client_address)
+                except OSError:
+                    pass  # sunucu bu sırada durdurulduysa (stop) kapalı sokete yazma hatası beklenir
 
+        return _Handler
+
+    def start(self) -> Tuple[bool, str]:
+        if self._servers:
+            return True, f"Yerel Şifreli DoH Sunucusu aktif ({self.bind_ip}:{self.port})."
+        handler = self._make_handler()
         try:
-            srv = socketserver.ThreadingUDPServer((self.bind_ip, self.port), _Handler)
-            srv.daemon_threads = True
-            self._udp_server = srv
-            self._thread = threading.Thread(target=srv.serve_forever, name="SuperDPI-LocalDoH53", daemon=True)
-            self._thread.start()
-            return True, f"Yerel Şifreli DoH Sunucusu ({self.bind_ip}:{self.port}) başlatıldı."
+            srv = socketserver.ThreadingUDPServer((self.bind_ip, self.port), handler)
         except Exception as exc:
-            self._udp_server = None
-            return False, f"127.0.0.1:{self.port} açılamadı: {exc}"
+            return False, f"{self.bind_ip}:{self.port} açılamadı: {exc}"
+        servers = [srv]
+        if self.bind_ipv6:
+            try:
+                servers.append(_UDPServer6(("::1", self.port), handler))
+            except Exception:
+                pass  # IPv6 yoksa yalnızca IPv4 ile devam et
+        for s in servers:
+            s.daemon_threads = True
+            threading.Thread(target=s.serve_forever, name="SuperDPI-LocalDoH53", daemon=True).start()
+        self._servers = servers
+        v6 = " + [::1]" if self.ipv6_active else ""
+        return True, f"Yerel Şifreli DoH Sunucusu ({self.bind_ip}{v6}:{self.port}) başlatıldı."
 
     def stop(self) -> None:
-        if self._udp_server is not None:
+        servers, self._servers = self._servers, []
+        for s in servers:
             try:
-                self._udp_server.shutdown()
-                self._udp_server.server_close()
+                s.shutdown()
+                s.server_close()
             except Exception:
                 pass
-            self._udp_server = None
+
+
+DNS_RECOVERY_TASK_NAME = "SuperDPI_DNSRecovery"
+# Uygulama çökerse / PC uygulama açılmadan yeniden başlarsa: açılışta SYSTEM olarak çalışır, yalnızca hâlâ
+# 127.0.0.1 / ::1 gösteren bağdaştırıcıları DHCP'ye döndürür ve kendini siler. Diskte betik dosyası YOKTUR
+# (SYSTEM'in çalıştıracağı, kullanıcının değiştirebileceği bir dosya olmasın diye komut satır içidir).
+DNS_RECOVERY_COMMAND = (
+    "powershell -NoP -NonI -C Get-DnsClientServerAddress|?{$_.ServerAddresses -match '^(127[.]0[.]0[.]1|::1)$'}"
+    "|%{Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses};"
+    "schtasks /Delete /TN " + DNS_RECOVERY_TASK_NAME + " /F"
+)
+
+_LOCAL_DNS = {"127.0.0.1", "::1"}
+_GUID_RE = re.compile(r"^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$")
+
+
+def _parse_static_dns(raw: object) -> List[str]:
+    """Kayıt defterindeki 'NameServer' değerini doğrulanmış IP listesine çevirir (betik enjeksiyonuna kapalı)."""
+    if isinstance(raw, (list, tuple)):
+        tokens = [str(t) for t in raw]
+    else:
+        tokens = re.split(r"[,\s]+", str(raw or ""))
+    out: List[str] = []
+    for tok in tokens:
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            addr = str(ipaddress.ip_address(tok))
+        except ValueError:
+            continue
+        if addr not in out:
+            out.append(addr)
+    return out
+
+
+def build_restore_script(backup: List[Dict[str, object]], current: List[Dict[str, object]]) -> str:
+    """Yedekteki statik DNS'leri geri yazan, diğerlerini DHCP'ye döndüren PowerShell betiği üretir.
+
+    - Yedekteki bağdaştırıcı statik DNS kullanıyorduysa o adresler geri yazılır.
+    - Statik değer zaten bizim ayarımızsa (127.0.0.1 / ::1) bayat yedek sayılır -> DHCP.
+    - Yedekte olmayıp şu an 127.0.0.1 / ::1 gösteren bağdaştırıcılar da DHCP'ye döner.
+    Betiğe yalnızca tam sayı indeksler, doğrulanmış GUID'ler ve ipaddress ile doğrulanmış IP'ler girer.
+    """
+    lines: List[str] = ["$ErrorActionPreference = 'SilentlyContinue'"]
+    handled: set = set()
+
+    def _emit(idx: int, guid: str, static: List[str]) -> None:
+        if guid and _GUID_RE.match(guid):
+            lines.append(
+                f"$i = (Get-NetAdapter -IncludeHidden | Where-Object {{ $_.InterfaceGuid -eq '{guid}' }}).ifIndex; "
+                f"if (-not $i) {{ $i = {idx} }}"
+            )
+        else:
+            lines.append(f"$i = {idx}")
+        lines.append("Set-DnsClientServerAddress -InterfaceIndex $i -ResetServerAddresses")
+        if static:
+            addrs = ",".join(f"'{a}'" for a in static)
+            lines.append(f"Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses @({addrs})")
+
+    for entry in backup:
+        try:
+            idx = int(entry.get("InterfaceIndex"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        static = _parse_static_dns(entry.get("StaticV4")) + _parse_static_dns(entry.get("StaticV6"))
+        if any(a in _LOCAL_DNS for a in static):
+            static = []
+        _emit(idx, str(entry.get("InterfaceGuid") or ""), static)
+        handled.add(idx)
+
+    for entry in current:
+        try:
+            idx = int(entry.get("InterfaceIndex"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        addrs = _parse_static_dns(entry.get("ServerAddresses"))
+        if idx not in handled and any(a in _LOCAL_DNS for a in addrs):
+            _emit(idx, str(entry.get("InterfaceGuid") or ""), [])
+            handled.add(idx)
+
+    lines += ["Clear-DnsClientCache", 'Write-Output "RESTORED"']
+    return "\n".join(lines)
 
 
 class SystemDNSManager:
@@ -363,15 +473,31 @@ class SystemDNSManager:
     _local_forwarder: Optional[LocalDoHForwarder] = None
 
     @staticmethod
-    def _run_ps(script: str) -> Tuple[int, str]:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-            capture_output=True,
-            text=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+    def _run_ps(script: str, timeout: float = 60.0) -> Tuple[int, str]:
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired:
+            return 1, "PowerShell zaman aşımı"
         out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
         return proc.returncode, out.strip()
+
+    @staticmethod
+    def _schtasks(args: List[str]) -> int:
+        try:
+            return subprocess.run(
+                ["schtasks", *args],
+                capture_output=True,
+                timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).returncode
+        except Exception:
+            return 1
 
     @classmethod
     def get_active_adapters(cls) -> List[Dict[str, object]]:
@@ -379,11 +505,17 @@ class SystemDNSManager:
         Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true } |
         ForEach-Object {
             $idx = $_.ifIndex
-            $dns = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4
+            $guid = $_.InterfaceGuid
+            $dns = Get-DnsClientServerAddress -InterfaceIndex $idx
+            $v4 = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$guid" -ErrorAction SilentlyContinue).NameServer
+            $v6 = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$guid" -ErrorAction SilentlyContinue).NameServer
             [PSCustomObject]@{
                 Name = $_.Name
                 InterfaceIndex = $idx
-                ServerAddresses = @($dns.ServerAddresses)
+                InterfaceGuid = "$guid"
+                ServerAddresses = @($dns | ForEach-Object { $_.ServerAddresses })
+                StaticV4 = "$v4"
+                StaticV6 = "$v6"
             }
         } | ConvertTo-Json -Compress
         """
@@ -396,6 +528,26 @@ class SystemDNSManager:
         except Exception:
             return []
 
+    @staticmethod
+    def _load_backup() -> List[Dict[str, object]]:
+        try:
+            data = json.loads(DNS_BACKUP_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    @staticmethod
+    def _write_backup(adapters: List[Dict[str, object]]) -> None:
+        DNS_BACKUP_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = DNS_BACKUP_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(adapters, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, DNS_BACKUP_FILE)
+
+    @classmethod
+    def is_shield_applied(cls) -> bool:
+        """Bu oturumda veya önceki (çökmüş) bir oturumda DNS kalkanı uygulandı mı?"""
+        return DNS_BACKUP_FILE.exists() or bool(cls._local_forwarder and cls._local_forwarder.is_running)
+
     @classmethod
     def apply_cloudflare_doh(cls) -> Tuple[bool, str]:
         """Yerel Parçalı-TLS DoH sunucusunu (127.0.0.1:53) başlatıp aktif bağdaştırıcıyı ona yönlendirir."""
@@ -407,18 +559,30 @@ class SystemDNSManager:
             return False, "Aktif fiziksel ağ bağdaştırıcısı bulunamadı."
 
         if cls._local_forwarder is None:
-            cls._local_forwarder = LocalDoHForwarder(DoHResolver(timeout=3.0))
+            cls._local_forwarder = LocalDoHForwarder(DoHResolver(timeout=3.0), bind_ipv6=True)
         ok_fwd, msg_fwd = cls._local_forwarder.start()
         if not ok_fwd:
             return False, msg_fwd
 
+        # Yalnızca SuperDPI öncesi durumu sakla: yedek zaten varsa (önceki çökme) üzerine yazma
         if not DNS_BACKUP_FILE.exists():
-            DNS_BACKUP_FILE.write_text(json.dumps(adapters, indent=2, ensure_ascii=False), encoding="utf-8")
+            cls._write_backup(adapters)
 
-        indices = ",".join(str(a["InterfaceIndex"]) for a in adapters)
+        # Çökme / yeniden başlatma emniyet kemeri (temiz geri yüklemede silinir)
+        cls._schtasks(
+            [
+                "/Create", "/TN", DNS_RECOVERY_TASK_NAME, "/TR", DNS_RECOVERY_COMMAND,
+                "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F",
+            ]
+        )
+
+        servers = ["'127.0.0.1'", "'8.8.8.8'"]
+        if cls._local_forwarder.ipv6_active:
+            servers.append("'::1'")
+        indices = ",".join(str(int(a["InterfaceIndex"])) for a in adapters)  # type: ignore[arg-type]
         script = f"""
         foreach ($idx in @({indices})) {{
-            Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @('127.0.0.1','8.8.8.8')
+            Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @({','.join(servers)})
         }}
         Clear-DnsClientCache
         Write-Output "OK"
@@ -431,7 +595,7 @@ class SystemDNSManager:
 
     @classmethod
     def restore_default_dns(cls) -> Tuple[bool, str]:
-        """Bağdaştırıcı DNS ayarlarını varsayılan DHCP moduna döndürür."""
+        """DNS'i SuperDPI öncesi hâline döndürür (yedekteki statik DNS'ler korunur, diğerleri DHCP)."""
         if cls._local_forwarder is not None:
             cls._local_forwarder.stop()
             cls._local_forwarder = None
@@ -439,24 +603,30 @@ class SystemDNSManager:
         if not is_admin():
             return False, "Sistem DNS sıfırlama için Yönetici yetkisi gereklidir."
 
-        adapters = cls.get_active_adapters()
-        if not adapters:
-            return False, "Aktif ağ bağdaştırıcısı bulunamadı."
+        backup = cls._load_backup()
+        current = cls.get_active_adapters()
+        script = build_restore_script(backup, current)
+        if "Set-DnsClientServerAddress" not in script:
+            cls._schtasks(["/Delete", "/TN", DNS_RECOVERY_TASK_NAME, "/F"])
+            DNS_BACKUP_FILE.unlink(missing_ok=True)
+            return True, "DNS ayarları zaten SuperDPI öncesi hâlinde."
 
-        indices = ",".join(str(a["InterfaceIndex"]) for a in adapters)
-        script = f"""
-        foreach ($idx in @({indices})) {{
-            Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses
-        }}
-        Clear-DnsClientCache
-        Write-Output "RESTORED"
-        """
         _code, out = cls._run_ps(script)
-        if DNS_BACKUP_FILE.exists():
-            try:
-                DNS_BACKUP_FILE.unlink()
-            except OSError:
-                pass
         if "RESTORED" in out:
-            return True, "Ağ bağdaştırıcısı DNS ayarları varsayılana (Otomatik/DHCP) döndürüldü."
+            cls._schtasks(["/Delete", "/TN", DNS_RECOVERY_TASK_NAME, "/F"])
+            DNS_BACKUP_FILE.unlink(missing_ok=True)
+            return True, "Ağ bağdaştırıcısı DNS ayarları SuperDPI öncesi hâline döndürüldü."
         return False, f"DNS sıfırlanamadı: {out}"
+
+    @classmethod
+    def recover_after_crash(cls) -> Optional[str]:
+        """Açılışta: önceki oturumdan kalan DNS kalkanını geri alır. Yapacak bir şey yoksa None döner."""
+        if not DNS_BACKUP_FILE.exists() or (cls._local_forwarder and cls._local_forwarder.is_running):
+            return None
+        if not is_admin():
+            return (
+                "Önceki oturumdan DNS kalkanı ayarı kalmış (127.0.0.1). Düzeltmek için uygulamayı Yönetici "
+                "olarak açın veya DNS sekmesindeki 'Varsayılan DNS'e Dön' butonunu kullanın."
+            )
+        _ok, msg = cls.restore_default_dns()
+        return f"Önceki oturumdan kalan DNS ayarı geri alındı: {msg}"

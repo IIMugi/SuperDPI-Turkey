@@ -28,6 +28,8 @@ class AppSettings:
     auto_apply_doh: bool = True
     minimize_to_tray: bool = True
     game_guard_enabled: bool = True
+    # Açılışta İSS adını göstermek için ipinfo.io'ya HTTPS isteği atılır (IP'niz o servise görünür)
+    isp_detect_enabled: bool = True
     custom_domains: List[str] = field(default_factory=list)
     last_scan_summary: str = "Akıllı Oto-Pilot hazır — Başlatmanız yeterli!"
     last_best_latency_ms: float = 0.0

@@ -65,6 +65,9 @@ class SuperDPIApp(ctk.CTk):
         self.configure(fg_color="#0B1120")
 
         self._ui_queue: "queue.Queue[Callable[[], None]]" = queue.Queue()
+        self._destroyed = False
+        self._quitting = False
+        self._engine_busy = False
         self.settings = AppSettings.load()
         self.doh = DoHResolver(timeout=3.0)
         self.engine = EngineManager(on_log=self._on_engine_log)
@@ -103,6 +106,7 @@ class SuperDPIApp(ctk.CTk):
         ok_eng, msg_eng = self.engine.engines_installed()
         self._append_log(f"[Sistem] {msg_eng}")
         self._detect_isp_async()
+        self._check_startup_state_async()
 
         if start_minimized:
             self.withdraw()
@@ -121,6 +125,20 @@ class SuperDPIApp(ctk.CTk):
 
     def _post_ui(self, fn: Callable[[], None]) -> None:
         self._ui_queue.put(fn)
+
+    def _run_bg(self, work: Callable[[], object], done: Optional[Callable[[object], None]] = None) -> None:
+        """Bloklayıcı işi (alt süreç, kilit, ağ, thread join) ana iş parçacığından uzakta çalıştırır."""
+
+        def _worker() -> None:
+            try:
+                result = work()
+            except Exception as exc:  # arayüz asla çökmesin
+                result = exc
+                self._on_engine_log(f"[HATA] {exc}")
+            if done is not None:
+                self._post_ui(lambda: done(result))
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_engine_log(self, msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -141,19 +159,49 @@ class SuperDPIApp(ctk.CTk):
 
     def _drain_ui_queue(self) -> None:
         try:
-            while True:
+            while not self._destroyed:
                 fn = self._ui_queue.get_nowait()
                 fn()
         except queue.Empty:
             pass
-        self.after(80, self._drain_ui_queue)
+        if not self._destroyed:
+            self.after(80, self._drain_ui_queue)
 
     def _periodic_health_check(self) -> None:
         if not self._is_scanning:
             self._refresh_status_banner()
         self.after(2000, self._periodic_health_check)
 
+    def _check_startup_state_async(self) -> None:
+        """Açılış denetimleri (alt süreç / PowerShell içerir) arka planda: oto-başlatma durumu + DNS kurtarma."""
+
+        def _work() -> tuple:
+            installed = EngineManager.is_autostart_installed()
+            unsafe = EngineManager.unsafe_elevated_task_present()
+            dns_msg = SystemDNSManager.recover_after_crash()
+            return installed, unsafe, dns_msg
+
+        def _done(res: object) -> None:
+            if not isinstance(res, tuple):
+                return
+            installed, unsafe, dns_msg = res
+            self.autostart_var.set(bool(installed))
+            if unsafe:
+                self._append_log(
+                    "[Güvenlik] Eski sürümün kurduğu yüksek yetkili başlangıç görevi, yazılabilir bir klasördeki "
+                    "exe'yi yönetici olarak çalıştırıyor. 'Windows Açılışında Otomatik Başlat' kutusunu kapatıp "
+                    "açarak güvenli yönteme geçin."
+                )
+            if dns_msg:
+                self._append_log(f"[DNS] {dns_msg}")
+
+        self._run_bg(_work, _done)
+
     def _detect_isp_async(self) -> None:
+        if not self.settings.isp_detect_enabled:
+            self.isp_badge.configure(text="🌐 İSS algılama kapalı")
+            return
+
         def _worker() -> None:
             info: ISPInfo = detect_isp(timeout=3.0)
             asn_part = f" ({info.asn})" if info.asn else ""
@@ -170,11 +218,15 @@ class SuperDPIApp(ctk.CTk):
                 f"[🎮 Oyun Koruması] '{game_name}' algılandı! Anti-cheat çakışmasını önlemek için "
                 "WinDivert sürücüsü kapatılıp Sürücüsüz 'Akıllı Oto-Pilot' moduna geçiliyor..."
             )
-            self.engine.stop_all(unload_driver=True, quiet=True)
             self.settings.active_profile_id = "smart_autopilot_proxy"
             self.settings.save()
             self._highlight_selected_profile_card()
-            self._start_selected_profile()
+            # sc stop / taskkill alt süreçleri + motor bekleme ana iş parçacığında DEĞİL
+            self._engine_busy = True
+            self._run_bg(
+                lambda: self.engine.stop_all(unload_driver=True, quiet=True),
+                lambda _r: self._start_selected_profile(),
+            )
 
     # ------------------------------------------------------------------
     # Arayüz İnşası
@@ -898,7 +950,8 @@ class SuperDPIApp(ctk.CTk):
         ctrl_frame.grid(row=0, column=0, padx=10, pady=(8, 6), sticky="ew")
         ctrl_frame.grid_columnconfigure((0, 1, 2), weight=1)
 
-        self.autostart_var = ctk.BooleanVar(value=EngineManager.is_autostart_installed())
+        # Gerçek durum açılışta arka planda sorgulanır (_check_startup_state_async) — schtasks ana thread'de çalışmaz
+        self.autostart_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(
             ctrl_frame,
             text="Windows Açılışında Otomatik Başlat",
@@ -924,6 +977,15 @@ class SuperDPIApp(ctk.CTk):
             command=self._save_checkbox_prefs,
             font=ctk.CTkFont(size=12, weight="bold"),
         ).grid(row=0, column=2, padx=12, pady=12, sticky="w")
+
+        self.isp_detect_var = ctk.BooleanVar(value=self.settings.isp_detect_enabled)
+        ctk.CTkCheckBox(
+            ctrl_frame,
+            text="Açılışta İSS'yi algıla (ipinfo.io'ya HTTPS isteği)",
+            variable=self.isp_detect_var,
+            command=self._save_checkbox_prefs,
+            font=ctk.CTkFont(size=12),
+        ).grid(row=1, column=0, columnspan=3, padx=12, pady=(0, 12), sticky="w")
 
         btn_sub = ctk.CTkFrame(parent, fg_color="transparent")
         btn_sub.grid(row=1, column=0, padx=10, pady=4, sticky="ew")
@@ -1025,17 +1087,26 @@ class SuperDPIApp(ctk.CTk):
             ok, msg = self.engine.start_profile(prof_id, set_system_proxy=True, quiet=False)
             if not ok:
                 self._on_engine_log(f"[HATA] {msg}")
-            self._post_ui(self._refresh_status_banner)
+            self._post_ui(self._clear_engine_busy)
             self._post_ui(self._render_learned_table)
 
+        self._engine_busy = True
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _clear_engine_busy(self) -> None:
+        self._engine_busy = False
+        self._last_banner_state = None
+        self._refresh_status_banner()
+
     def _on_toggle_clicked(self) -> None:
-        if self._is_scanning:
+        if self._is_scanning or self._engine_busy:
             return
         if self.engine.is_running:
-            self.engine.stop_all(unload_driver=False, quiet=False)
-            self._refresh_status_banner()
+            self._engine_busy = True
+            self._run_bg(
+                lambda: self.engine.stop_all(unload_driver=False, quiet=False),
+                lambda _r: self._clear_engine_busy(),
+            )
         else:
             self._start_selected_profile()
 
@@ -1240,22 +1311,38 @@ class SuperDPIApp(ctk.CTk):
         self.settings.auto_apply_doh = bool(self.auto_doh_var.get())
         self.settings.minimize_to_tray = bool(self.tray_var.get())
         self.settings.game_guard_enabled = bool(self.game_guard_var.get())
+        self.settings.isp_detect_enabled = bool(self.isp_detect_var.get())
         self.settings.save()
 
     def _on_autostart_toggled(self) -> None:
         want = bool(self.autostart_var.get())
-        ok, msg = EngineManager.set_autostart(want)
-        self._append_log(f"[Başlangıç] {msg}")
-        if not ok:
-            self.autostart_var.set(EngineManager.is_autostart_installed())
+        elevated = get_profile(self.settings.active_profile_id).requires_admin
+
+        def _work() -> tuple:
+            ok, msg = EngineManager.set_autostart(want, elevated=elevated)
+            return ok, msg, EngineManager.is_autostart_installed()
+
+        def _done(res: object) -> None:
+            if isinstance(res, tuple):
+                _ok, msg, installed = res
+                self._append_log(f"[Başlangıç] {msg}")
+                self.autostart_var.set(bool(installed))
+
+        self._run_bg(_work, _done)
 
     def _on_cleanup_services_clicked(self) -> None:
         if not is_admin():
             self._append_log("[HATA] Servis temizliği için Yönetici yetkisi gereklidir.")
             return
-        self.engine.stop_all(unload_driver=True, quiet=False)
-        self._append_log("[Temizlik] Eski GoodbyeDPI, Zapret ve WinDivert servis kalıntıları temizlendi.")
-        self._refresh_status_banner()
+        if self._engine_busy:
+            return
+        self._engine_busy = True
+
+        def _done(_r: object) -> None:
+            self._append_log("[Temizlik] Eski GoodbyeDPI, Zapret ve WinDivert servis kalıntıları temizlendi.")
+            self._clear_engine_busy()
+
+        self._run_bg(lambda: self.engine.stop_all(unload_driver=True, quiet=False), _done)
 
     def _on_repair_engines_clicked(self) -> None:
         def _worker() -> None:
@@ -1281,10 +1368,24 @@ class SuperDPIApp(ctk.CTk):
             self._quit_completely()
 
     def _quit_completely(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        # Pencereyi hemen gizle; motor durdurma + DNS geri yükleme (thread join, PowerShell) arkada
+        self.withdraw()
         if self._scanner:
             self._scanner.cancel()
         self.game_guard.stop()
-        self.engine.stop_all(unload_driver=False, quiet=True)
-        self.doh.close()
-        self.tray.stop()
-        self.destroy()
+
+        def _work() -> None:
+            self.engine.stop_all(unload_driver=False, quiet=True)
+            if SystemDNSManager.is_shield_applied() and is_admin():
+                SystemDNSManager.restore_default_dns()
+
+        def _finish(_r: object) -> None:
+            self.doh.close()
+            self.tray.stop()
+            self._destroyed = True
+            self.destroy()
+
+        self._run_bg(_work, _finish)

@@ -31,6 +31,7 @@ Mevcut `.cmd` betikleri bilgisayardaki **tüm internet trafiğini** körü kör�
    Hangi sitenin normal geçtiğini, hangisinin *Hızlı Bölme* veya *2-Bayt Mikro* ile açıldığını arayüzden canlı izleyebilir ve istediğiniz siteye tek tıkla özel kural atayabilirsiniz.
 3. **🌐 Gizlilik Dostu Otomatik İSS Algılama:**
    IP adresinizi kaydetmeden veya göstermeden altyapınızı (*Turkcell Superonline*, *Türk Telekom*, *Kablonet*, *TurkNet*) otomatik tanır.
+   *Not:* Bunun için açılışta `ipinfo.io` adresine tek bir HTTPS isteği gider (servis IP adresinizi doğal olarak görür). İstemiyorsanız **Sistem & Oyun Koruması** sekmesinden kapatabilirsiniz. Öğrenilen siteler (`config/learned_domains.json`, `config/auto_blocked_hosts.txt`) yalnızca bilgisayarınızda kalır.
 4. **📡 Keenetic (OPKG Entware) & OpenWrt Aktarıcı:**
    Bilgisayarda keşfettiğiniz engelli siteleri ve Sıfır-SSL-Hatalı `nfqws` parametrelerini tek tıkla modeminize aktararak evdeki telefon, TV ve konsollarda da tüm engelleri kaldırabilirsiniz.
 5. **🛡️ Çift Motorlu Çekirdek Hibrit Seçeneği:**

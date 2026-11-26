@@ -86,22 +86,11 @@ def classify_isp_text(isp_raw: str, org_raw: str = "", as_raw: str = "") -> ISPI
 
 
 def detect_isp(timeout: float = 3.0) -> ISPInfo:
-    """IP adresini saklamadan aktif İSS adını ve ASN bilgisini döndürür."""
-    # Yalnızca isp, org ve as alanlarını iste (query/IP alanını bile istemiyoruz!)
-    try:
-        with httpx.Client(timeout=timeout, trust_env=False) as client:
-            resp = client.get("http://ip-api.com/json/?fields=status,isp,org,as")
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get("status") == "success":
-                    return classify_isp_text(
-                        str(data.get("isp", "")),
-                        str(data.get("org", "")),
-                        str(data.get("as", "")),
-                    )
-    except Exception:
-        pass
+    """Aktif İSS adını ve ASN bilgisini döndürür (IP saklanmaz / gösterilmez).
 
+    Yalnızca HTTPS (ipinfo.io) kullanılır: şifresiz bir sorgu hem İSS'ye hem araya girene görünür olurdu.
+    Sorguyu yapan servis IP adresinizi doğal olarak görür; ayarlardan kapatılabilir (isp_detect_enabled).
+    """
     try:
         with httpx.Client(timeout=timeout, trust_env=False) as client:
             resp = client.get("https://ipinfo.io/json")

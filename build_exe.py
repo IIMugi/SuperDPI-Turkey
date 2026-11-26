@@ -65,7 +65,7 @@ def build() -> None:
     bundle_dir = DIST_DIR / "SuperDPI-Turkey"
     target_cfg = bundle_dir / "config"
     target_cfg.mkdir(parents=True, exist_ok=True)
-    for cfg_name in ("safe_direct_hosts.txt", "auto_blocked_hosts.txt"):
+    for cfg_name in ("safe_direct_hosts.txt", "auto_blocked_hosts.default.txt"):
         src_cfg = ROOT / "config" / cfg_name
         if src_cfg.exists():
             shutil.copy2(src_cfg, target_cfg / cfg_name)

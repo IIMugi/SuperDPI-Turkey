@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import ipaddress
 import json
 import os
+import re
 import socket
 import struct
 import threading
@@ -28,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, Optional, Set, Tuple
 
-from superdpi import CONFIG_DIR
+from superdpi import CONFIG_DIR, ensure_auto_blocked_file
 from superdpi.doh_resolver import DoHResolver
 
 LEARNED_DOMAINS_FILE = CONFIG_DIR / "learned_domains.json"
@@ -38,6 +40,50 @@ AUTO_BLOCKED_FILE = CONFIG_DIR / "auto_blocked_hosts.txt"
 STRATEGY_DIRECT = "DIRECT"
 STRATEGY_SPLIT_FAST = "SPLIT_FAST"
 STRATEGY_MICRO_2B = "MICRO_2B"
+
+
+class SelfLoopError(ConnectionError):
+    """Proxy'nin kendi dinleme adresine geri bağlanma girişimi (sonsuz döngü / bağlantı fırtınası)."""
+
+
+def is_loopback_host(host: str) -> bool:
+    """'localhost', 127.0.0.0/8, ::1 veya 0.0.0.0 gibi bu makineyi gösteren hedefleri tanır."""
+    h = host.strip().strip("[]").lower().rstrip(".")
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_unspecified
+
+
+_HOP_BY_HOP_HEADERS = (b"connection", b"proxy-connection", b"keep-alive")
+
+
+def rewrite_http_request_header(header: bytes, obfuscate_host: bool) -> bytes:
+    """Düz HTTP isteğini tek-istek-tek-bağlantı olacak şekilde yeniden yazar.
+
+    Proxy yalnızca ilk isteğin Host başlığına bakarak üst bağlantıyı açar; tarayıcı aynı proxy
+    bağlantısından başka bir siteye ikinci istek gönderirse yanlış sunucuya gider. Bu yüzden
+    hop-by-hop başlıklar atılır ve 'Connection: close' eklenir (RFC 9112 §9.6).
+    """
+    lines = header.split(b"\r\n")
+    names = [ln.split(b":", 1)[0].strip().lower() for ln in lines[1:] if ln]
+    is_upgrade = b"upgrade" in names
+    out = [lines[0]]
+    for line in lines[1:]:
+        if not line:
+            continue
+        name = line.split(b":", 1)[0].strip().lower()
+        if name in _HOP_BY_HOP_HEADERS and not is_upgrade:
+            continue
+        if obfuscate_host and name == b"host":
+            line = b"hoSt:" + line.split(b":", 1)[1]
+        out.append(line)
+    if not is_upgrade:
+        out.append(b"Connection: close")
+    return b"\r\n".join(out) + b"\r\n\r\n"
 
 
 def get_base_domain(host: str) -> str:
@@ -175,6 +221,7 @@ class LearnedDomainStore:
             if strategy != STRATEGY_DIRECT:
                 try:
                     existing = set()
+                    ensure_auto_blocked_file(AUTO_BLOCKED_FILE)
                     if AUTO_BLOCKED_FILE.exists():
                         existing = set(AUTO_BLOCKED_FILE.read_text(encoding="utf-8", errors="ignore").splitlines())
                     if base not in existing:
@@ -471,6 +518,23 @@ class NativeSNIFragmenterProxy:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
 
+    def _is_self_endpoint(self, host: str, port: int) -> bool:
+        return int(port) == int(self.port) and is_loopback_host(str(host))
+
+    async def _open_upstream(
+        self, host: str, port: int, timeout: float
+    ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Tüm üst bağlantılar buradan açılır: proxy'nin kendine bağlanmasını (döngü) engeller."""
+        if self._is_self_endpoint(host, port):
+            raise SelfLoopError(f"{host}:{port} proxy'nin kendisi")
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+        # DNS ile 127.0.0.1'e çözülen adlar (örn. localtest.me) için bağlantı sonrası kontrol
+        peer = writer.get_extra_info("peername")
+        if peer and self._is_self_endpoint(str(peer[0]), int(peer[1])):
+            writer.close()
+            raise SelfLoopError(f"{host}:{port} -> proxy'nin kendisi ({peer[0]})")
+        return reader, writer
+
     async def _resolve_doh(self, target_host: str) -> str:
         loop = asyncio.get_running_loop()
         ips = await loop.run_in_executor(None, self.doh.resolve_a, target_host, True)
@@ -545,8 +609,8 @@ class NativeSNIFragmenterProxy:
         """Belirtilen stratejiyle hedefe bağlanıp gerçek bir TLS ServerHello (0x16 0x03) gelip gelmediğini sınar."""
         remote_writer: Optional[asyncio.StreamWriter] = None
         try:
-            remote_reader, remote_writer = await asyncio.wait_for(
-                asyncio.open_connection(connect_addr, target_port), timeout=min(timeout, 2.2)
+            remote_reader, remote_writer = await self._open_upstream(
+                connect_addr, target_port, timeout=min(timeout, 2.2)
             )
             sock = remote_writer.get_extra_info("socket")
             if sock is None:
@@ -677,6 +741,69 @@ class NativeSNIFragmenterProxy:
             except Exception:
                 pass
 
+    async def _pipe_single_http_exchange(
+        self,
+        header: bytes,
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+        remote_reader: asyncio.StreamReader,
+        remote_writer: asyncio.StreamWriter,
+    ) -> None:
+        """Düz HTTP'de bağlantı başına TEK istek/yanıt.
+
+        'Connection: close' kurala uyan sunucularda zaten yeterlidir; uymayan sunucuya karşı da tarayıcı aynı
+        proxy bağlantısından ikinci bir istek gönderirse bu istek ilk siteye İLETİLMEZ, bağlantı kapatılır
+        (tarayıcı isteği yeni bir bağlantıyla tekrarlar).
+        """
+        lower = header.lower()
+        if b"\r\nupgrade:" in lower or b"\r\ntransfer-encoding:" in lower:
+            await asyncio.gather(
+                self._pipe_plain(client_reader, remote_writer),
+                self._pipe_plain(remote_reader, client_writer),
+            )
+            return
+
+        m = re.search(rb"\r\ncontent-length:\s*(\d+)", lower)
+        body_left = int(m.group(1)) if m else 0
+
+        async def client_to_remote() -> None:
+            nonlocal body_left
+            try:
+                while body_left > 0:
+                    data = await client_reader.read(min(65536, body_left))
+                    if not data:
+                        return
+                    remote_writer.write(data)
+                    await remote_writer.drain()
+                    body_left -= len(data)
+                # Gövde bitti: bundan sonra gelen her bayt ya EOF ya da BAŞKA bir istektir -> iletme, kapat
+                await client_reader.read(1)
+            except Exception:
+                pass
+            finally:
+                for w in (remote_writer, client_writer):
+                    try:
+                        w.close()
+                    except Exception:
+                        pass
+
+        async def remote_to_client() -> None:
+            try:
+                head = await remote_reader.readuntil(b"\r\n\r\n")
+                if not re.match(rb"HTTP/1\.\d 1\d\d", head):
+                    head = rewrite_http_request_header(head, obfuscate_host=False)
+                client_writer.write(head)
+                await client_writer.drain()
+            except asyncio.IncompleteReadError as exc:
+                client_writer.write(exc.partial)
+            except asyncio.LimitOverrunError:
+                pass  # aşırı büyük başlık: dokunmadan aktar
+            except Exception:
+                pass
+            await self._pipe_plain(remote_reader, client_writer)
+
+        await asyncio.gather(client_to_remote(), remote_to_client())
+
     async def _handle_client(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
         remote_writer: Optional[asyncio.StreamWriter] = None
         try:
@@ -725,8 +852,8 @@ class NativeSNIFragmenterProxy:
 
                 # TLS dışı bir protokolse doğrudan geçir
                 if len(first_payload) < 6 or first_payload[0] != 0x16:
-                    remote_reader, remote_writer = await asyncio.wait_for(
-                        asyncio.open_connection(target_host, target_port), timeout=5.0
+                    remote_reader, remote_writer = await self._open_upstream(
+                        target_host, target_port, timeout=5.0
                     )
                     remote_writer.write(first_payload)
                     await remote_writer.drain()
@@ -765,23 +892,23 @@ class NativeSNIFragmenterProxy:
 
                 strat = self.store.get_strategy(target_host)
                 if strat == STRATEGY_DIRECT:
-                    remote_reader, remote_writer = await asyncio.wait_for(
-                        asyncio.open_connection(target_host, target_port), timeout=5.0
+                    remote_reader, remote_writer = await self._open_upstream(
+                        target_host, target_port, timeout=5.0
                     )
-                    remote_writer.write(header)
+                    remote_writer.write(rewrite_http_request_header(header, obfuscate_host=False))
                     await remote_writer.drain()
                 else:
+                    if self._is_self_endpoint(target_host, target_port):
+                        raise SelfLoopError(target_host)
                     resolved_ip = await self._resolve_doh(target_host)
-                    remote_reader, remote_writer = await asyncio.wait_for(
-                        asyncio.open_connection(resolved_ip, target_port), timeout=5.0
+                    remote_reader, remote_writer = await self._open_upstream(
+                        resolved_ip, target_port, timeout=5.0
                     )
-                    patched = header.replace(b"\r\nHost:", b"\r\nhoSt:").replace(b"\r\nhost:", b"\r\nhoSt:")
-                    remote_writer.write(patched)
+                    remote_writer.write(rewrite_http_request_header(header, obfuscate_host=True))
                     await remote_writer.drain()
 
-                await asyncio.gather(
-                    self._pipe_plain(client_reader, remote_writer),
-                    self._pipe_plain(remote_reader, client_writer),
+                await self._pipe_single_http_exchange(
+                    header, client_reader, client_writer, remote_reader, remote_writer
                 )
         except Exception:
             try:
