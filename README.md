@@ -88,14 +88,14 @@ Sistem proxy'si doğrudan değil, `PROXY 127.0.0.1:8881; DIRECT` döndüren bir 
 
 ### Hazır sürüm (önerilen — Python gerekmez)
 
-1. [**Releases**](https://github.com/IIMugi/SuperDPI-Turkey/releases/latest) sayfasından `SuperDPI-Turkey-v1.0.0-win64-Portable.zip` dosyasını indirip bir klasöre çıkarın.
+1. [**Releases**](https://github.com/IIMugi/SuperDPI-Turkey/releases/latest) sayfasından `SuperDPI-Turkey-v1.0.1-win64-Portable.zip` dosyasını indirip bir klasöre çıkarın.
 2. `SuperDPI-Turkey.exe` dosyasını çalıştırın.
 3. **▶ BAŞLAT** düğmesine basın. Hepsi bu.
 
 > [!NOTE]
 > Uygulama dijital olarak imzalı olmadığı için Windows SmartScreen *"Windows bilgisayarınızı korudu"* uyarısı gösterebilir. **Ek bilgi → Yine de çalıştır** ile açabilirsiniz. İndirdiğiniz dosyanın değiştirilmediğini, sürümle gelen `SHA256SUMS.txt` ile karşılaştırarak doğrulayabilirsiniz:
 > ```powershell
-> Get-FileHash .\SuperDPI-Turkey-v1.0.0-win64-Portable.zip -Algorithm SHA256
+> Get-FileHash .\SuperDPI-Turkey-v1.0.1-win64-Portable.zip -Algorithm SHA256
 > ```
 
 Discord masaüstü ses odaları için üstteki **Yönetici Olarak Yeniden Başlat** düğmesine basıp *Akıllı Oto-Pilot Pro + Discord Ses UDP* profilini seçin.

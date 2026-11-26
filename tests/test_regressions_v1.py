@@ -1,8 +1,7 @@
 """v1.0.0 öncesi denetim (2026-11-26) regresyon ve stres testleri.
 
 - Normal testler: düzeltilen 7 bulgunun bir daha geri gelmemesini sağlar.
-- xfail testler: denetimde bulunan ama henüz düzeltilmemiş hatalar. strict=True olanlar düzeltildiği an
-  "XPASS(strict)" ile kırmızıya döner — o zaman xfail işaretini kaldırın.
+- v1.0.1: denetimde kalan 14 bilinen hata (eskiden xfail) düzeltildi; artık hepsi normal test.
 - Gerçek config/ klasörüne dokunulmaz (tmp_path'e yönlendirilir).
 - Adında "live" geçen testler gerçek ağ kullanır (CI'da -k "not live" ile atlanır).
 """
@@ -19,6 +18,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import zipfile
@@ -27,6 +27,7 @@ from pathlib import Path
 
 import dns.message
 import dns.query
+import dns.rcode
 import dns.rrset
 import pytest
 
@@ -645,7 +646,7 @@ def test_elevated_autostart_from_user_folder_never_creates_highest_task(monkeypa
     assert ok and run_values[-1] is None
 
 
-# =========================================================================== Denetimden kalan bilinen hatalar (xfail)
+# =========================================================================== v1.0.1: denetimden kalan hatalar (DÜZELTİLDİ)
 def test_sni_parser_fuzz_never_raises():
     rng = random.Random(1337)
     base = mock_client_hello("discord.com")
@@ -658,7 +659,6 @@ def test_sni_parser_fuzz_never_raises():
         find_tls_sni_split_offsets(b)
 
 
-@pytest.mark.xfail(strict=True, reason="Bilinen: PAC'e alan adları kaçışsız yazılıyor")
 def test_pac_learned_domain_escaped_and_valid_js():
     pac = WindowsSystemProxyHelper.build_pac_script(extra_direct_domains={"good.com", "evil'}; var z={'a"}).decode()
     node = shutil.which("node")
@@ -668,24 +668,20 @@ def test_pac_learned_domain_escaped_and_valid_js():
     assert r.returncode == 0
 
 
-@pytest.mark.xfail(strict=True, reason="Bilinen: PAC öğrenilen DIRECT'i yalnızca tam eşleşmede uyguluyor")
 def test_pac_learned_direct_applies_to_subdomains():
     pac = WindowsSystemProxyHelper.build_pac_script(extra_direct_domains={"learned-site.org"}).decode()
     assert _pac_eval(pac, ["www.learned-site.org"])["www.learned-site.org"] == "DIRECT"
 
 
-@pytest.mark.xfail(strict=True, reason="Bilinen: '*fast.com' / '*google.com' alakasız siteleri yakalıyor")
 def test_pac_wildcards_do_not_overmatch():
     res = _pac_eval(WindowsSystemProxyHelper.build_pac_script().decode(), ["breakfast.com", "notgoogle.com"])
     assert res["breakfast.com"] != "DIRECT" and res["notgoogle.com"] != "DIRECT"
 
 
-@pytest.mark.xfail(strict=True, reason="Bilinen: IP adresleri son iki oktete indiriliyor")
 def test_base_domain_keeps_ip_addresses():
     assert get_base_domain("192.168.1.10") == "192.168.1.10"
 
 
-@pytest.mark.xfail(strict=False, reason="Bilinen: eşzamanlı kayıt atomik değil (zamanlamaya bağlı)")
 def test_learned_store_concurrent_saves_lose_nothing(isolated_config):
     store = LearnedDomainStore()
     with ThreadPoolExecutor(32) as ex:
@@ -695,7 +691,6 @@ def test_learned_store_concurrent_saves_lose_nothing(isolated_config):
     assert len(data) == 400
 
 
-@pytest.mark.xfail(strict=True, reason="Bilinen: _domain_locks aynı siteye paralel bağlantıları sıraya sokuyor")
 def test_parallel_discovery_not_serialized_by_domain_lock(proxy):
     async def fake_try(*a, **k):
         await asyncio.sleep(0.5)
@@ -726,7 +721,6 @@ def test_parallel_discovery_not_serialized_by_domain_lock(proxy):
     assert max(times) < 3.0
 
 
-@pytest.mark.xfail(strict=True, reason="Bilinen: half-close'da writer.close() yanıtı düşürüyor (write_eof gerekli)")
 def test_half_close_preserves_response(proxy):
     def handler(c):
         data = b""
@@ -758,7 +752,6 @@ def test_half_close_preserves_response(proxy):
     assert got == b"RESPONSE:hello"
 
 
-@pytest.mark.xfail(strict=True, reason="Bilinen: stop() açık tünel görevlerini iptal etmiyor (soket sızıntısı)")
 def test_stop_closes_live_tunnels(proxy):
     def echo(c):
         while True:
@@ -792,7 +785,6 @@ def test_stop_closes_live_tunnels(proxy):
     assert still_open == 0
 
 
-@pytest.mark.xfail(strict=False, reason="Bilinen: DoH ve getaddrinfo aynı varsayılan executor'ı paylaşıyor (CPU sayısına bağlı)")
 def test_default_executor_starvation_delays_known_direct_sites(proxy):
     def tls_like(c):
         c.recv(4096)
@@ -822,7 +814,6 @@ def test_default_executor_starvation_delays_known_direct_sites(proxy):
     assert dt < 1.0
 
 
-@pytest.mark.xfail(strict=True, reason="Bilinen: UDP 53 sunucusu her paket için sınırsız thread açıyor")
 def test_forwarder_thread_count_is_bounded():
     fwd = dr.LocalDoHForwarder(StubDoH(delay=1.5), port=_free_udp_port())
     fwd.start()
@@ -840,7 +831,6 @@ def test_forwarder_thread_count_is_bounded():
     assert peak <= 64
 
 
-@pytest.mark.xfail(strict=True, reason="Bilinen: aynı anda gelen aynı sorgular birleştirilmiyor")
 def test_forwarder_dedups_identical_inflight_queries():
     stub = StubDoH(delay=0.8)
     fwd = dr.LocalDoHForwarder(stub, port=_free_udp_port())
@@ -854,7 +844,6 @@ def test_forwarder_dedups_identical_inflight_queries():
     assert stub.calls <= 2
 
 
-@pytest.mark.xfail(strict=True, reason="Bilinen: UDP 53 önbelleği sınırsız büyüyor")
 def test_forwarder_cache_is_bounded():
     fwd = dr.LocalDoHForwarder(StubDoH(), port=_free_udp_port())
     fwd.start()
@@ -870,7 +859,6 @@ def test_forwarder_cache_is_bounded():
     assert size <= 4096
 
 
-@pytest.mark.xfail(strict=True, reason="Bilinen: üst akış başarısızsa SERVFAIL dönmüyor")
 def test_forwarder_answers_servfail_on_upstream_failure():
     fwd = dr.LocalDoHForwarder(StubDoH(fail=True), port=_free_udp_port())
     fwd.start()
@@ -886,7 +874,6 @@ def test_forwarder_answers_servfail_on_upstream_failure():
     assert resp is not None
 
 
-@pytest.mark.xfail(strict=True, reason="Bilinen: parçalı-TLS DoH'ta toplam süre sınırı yok")
 def test_doh_fragmented_tls_has_total_deadline(monkeypatch):
     stop = threading.Event()
 
@@ -919,6 +906,198 @@ def _swallow(fn):
         fn()
     except Exception:
         pass
+
+
+# =========================================================================== v1.0.1: testsiz kalan maddeler + ek korumalar
+def test_slow_but_open_site_is_learned_as_direct(proxy):
+    """DIRECT 0,65 sn'de cevap vermedi diye iptal edilmez; yavaş ama açık site 'engelli' diye öğrenilmez."""
+
+    def slow_tls(c):
+        c.recv(4096)
+        time.sleep(1.2)
+        c.sendall(b"\x16\x03\x03\x00\x02\x02\x00")
+        time.sleep(1.0)
+
+    srv = TCPServer(slow_tls)
+
+    async def dead_doh(h):
+        return "127.0.0.2"  # DPI aşma yolu da açılamasın: tek doğru cevap DIRECT
+
+    proxy._resolve_doh = dead_doh
+    proxy.start()
+    s = connect_tunnel(proxy.port, f"localhost:{srv.port}")
+    s.sendall(mock_client_hello("localhost"))
+    s.settimeout(8)
+    got = s.recv(16)
+    s.close()
+    srv.close()
+    assert got.startswith(b"\x16\x03")
+    assert proxy.store.get_strategy("localhost") == STRATEGY_DIRECT
+
+
+def test_micro_wins_race_but_slow_direct_still_decides_learning(proxy):
+    """Soğuk DNS yüzünden DIRECT geç kaldı ve DPI aşma önce açtı: kullanıcı parçalı bağlantıyı alır,
+    ama DIRECT sonradan açılırsa site DIRECT öğrenilir (engelli sanılmaz) ve sınama bağlantısı kapanır."""
+
+    class W:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    direct_w, micro_w = W(), W()
+
+    async def fake_try(addr, port, hello, strategy, timeout):
+        if strategy == STRATEGY_DIRECT:
+            await asyncio.sleep(1.0)
+            return (None, direct_w, b"\x16\x03D")
+        if strategy == STRATEGY_MICRO_2B:
+            await asyncio.sleep(0.1)
+            return (None, micro_w, b"\x16\x03M")
+        return None
+
+    async def fake_doh(h):
+        return "127.0.0.1"
+
+    proxy._try_upstream_tls = fake_try
+    proxy._resolve_doh = fake_doh
+
+    async def main():
+        res, strategy = await proxy._discover("slow-dns.example", 443, b"hello", "slow-dns.example")
+        assert res[2] == b"\x16\x03M" and strategy == STRATEGY_MICRO_2B
+        await asyncio.sleep(1.3)
+
+    asyncio.run(main())
+    assert proxy.store.get_strategy("slow-dns.example") == STRATEGY_DIRECT
+    assert direct_w.closed and not micro_w.closed
+    blocked = nf.AUTO_BLOCKED_FILE.read_text(encoding="utf-8") if nf.AUTO_BLOCKED_FILE.exists() else ""
+    assert "slow-dns.example" not in blocked  # geçici karar motorun engelli listesine sızmaz
+
+
+def test_idle_tunnel_is_closed(proxy):
+    def echo(c):
+        while True:
+            d = c.recv(4096)
+            if not d:
+                return
+            c.sendall(d)
+
+    srv = TCPServer(echo)
+    proxy.idle_timeout = 0.5
+    proxy.start()
+    s = connect_tunnel(proxy.port, f"127.0.0.1:{srv.port}")
+    s.sendall(b"ping")
+    s.settimeout(3)
+    assert s.recv(10) == b"ping"
+    s.settimeout(6)
+    t0 = time.perf_counter()
+    try:
+        closed = s.recv(10) == b""
+    except ConnectionError:
+        closed = True
+    dt = time.perf_counter() - t0
+    s.close()
+    srv.close()
+    assert closed and dt < 5.0
+
+
+def test_base_domain_suffixes_and_ipv6():
+    assert get_base_domain("www.xyz.tr") == "xyz.tr"  # .tr'ye doğrudan kayıt (3 harfli ad)
+    assert get_base_domain("a.b.com.tr") == "b.com.tr"
+    assert get_base_domain("static.bbc.co.uk") == "bbc.co.uk"
+    assert get_base_domain("me.github.io") == "me.github.io"
+    assert get_base_domain("[::1]") == "::1"
+    assert get_base_domain("2001:db8::1") == "2001:db8::1"
+    assert get_base_domain("www.instagram.com") == "instagram.com"
+
+
+def test_pac_static_suffixes_cover_bare_and_subdomains():
+    hosts = ["google.com", "www.google.com", "rr1.googlevideo.com", "example.org", "evil.com.attacker.net"]
+    res = _pac_eval(WindowsSystemProxyHelper.build_pac_script().decode(), hosts)
+    assert res["google.com"] == res["www.google.com"] == res["rr1.googlevideo.com"] == "DIRECT"
+    assert res["example.org"].startswith("PROXY") and res["evil.com.attacker.net"].startswith("PROXY")
+
+
+def test_runonce_cleanup_removes_only_our_pac():
+    cmd = WindowsSystemProxyHelper.runonce_cleanup_command(8881)
+    assert "AutoConfigURL" in cmd and ":8881/proxy.pac" in cmd and "Remove-ItemProperty" in cmd
+    assert len(cmd) <= 260  # RunOnce komut satırı sınırı
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows'a özgü")
+def test_windows_shutdown_message_removes_pac(monkeypatch):
+    """GUI exe'nin konsolu yok: kapanışta temizliği gizli pencere WM_ENDSESSION ile yapmalı."""
+    import ctypes
+
+    calls = []
+    monkeypatch.setattr(WindowsSystemProxyHelper, "disable_if_ours", classmethod(lambda cls, port=8881: calls.append(port)))
+    WindowsSystemProxyHelper._start_session_end_watcher(8881)
+    user32 = ctypes.windll.user32
+    user32.FindWindowW.restype = ctypes.c_void_p
+    hwnd = None
+    for _ in range(50):
+        hwnd = user32.FindWindowW("SuperDPISessionEndWatcher", None)
+        if hwnd:
+            break
+        time.sleep(0.05)
+    assert hwnd, "gizli kapanış penceresi oluşmadı"
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+    user32.SendMessageW(hwnd, 0x0016, 0, 0)  # WM_ENDSESSION, kapanış İPTAL edildi -> dokunma
+    assert calls == []
+    user32.SendMessageW(hwnd, 0x0016, 1, 0)  # WM_ENDSESSION, oturum gerçekten kapanıyor
+    assert calls == [8881]
+
+
+def test_engine_stderr_is_drained_so_engine_never_blocks():
+    """Okunmayan stderr borusu dolunca motor bloklanırdı; 2 MB yazan süreç takılmadan bitmeli."""
+    code = "import sys\nfor i in range(20000): sys.stderr.write('x'*100+'\\n')\nsys.stderr.write('SON SATIR\\n')"
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    th, tail = em.start_stderr_drain(proc)
+    try:
+        proc.wait(timeout=20)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    th.join(5)
+    assert tail and tail[-1] == "SON SATIR"
+
+
+def test_forwarder_does_not_cache_servfail():
+    stub = StubDoH(fail=True)
+    fwd = dr.LocalDoHForwarder(stub, port=_free_udp_port())
+    fwd.start()
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.settimeout(2.0)
+    try:
+        for _ in range(2):
+            u.sendto(_q("fail2.example"), ("127.0.0.1", fwd.port))
+            r = dns.message.from_wire(u.recv(4096))
+            assert r.rcode() == dns.rcode.SERVFAIL
+    finally:
+        fwd.stop()
+        u.close()
+    assert stub.calls == 2 and len(fwd._wire_cache) == 0
+
+
+def test_forwarder_reply_keeps_each_clients_txid():
+    fwd = dr.LocalDoHForwarder(StubDoH(delay=0.3), port=_free_udp_port())
+    fwd.start()
+    socks = []
+    try:
+        for i in range(5):
+            u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            u.settimeout(3.0)
+            q = dns.message.make_query("same-txid.example", "A")
+            q.id = 1000 + i
+            u.sendto(q.to_wire(), ("127.0.0.1", fwd.port))
+            socks.append((u, q.id))
+        for u, qid in socks:
+            r = dns.message.from_wire(u.recv(4096))
+            assert r.id == qid and r.answer
+    finally:
+        fwd.stop()
+        for u, _ in socks:
+            u.close()
 
 
 # =========================================================================== canlı (CI'da atlanır)

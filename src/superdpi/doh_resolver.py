@@ -22,11 +22,14 @@ import ssl
 import subprocess
 import threading
 import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import dns.message
 import dns.query
+import dns.rcode
 import dns.rdatatype
 
 from superdpi import DNS_BACKUP_FILE, is_admin
@@ -56,9 +59,20 @@ class DNSCheckResult:
 
 
 def query_doh_fragmented_tls(wire_query: bytes, ip: str, sni_host: str, timeout: float = 3.0) -> bytes:
-    """TLS ClientHello paketini 2 baytlık parçalara bölerek Superonline DoH SNI engelini aşar."""
+    """TLS ClientHello paketini 2 baytlık parçalara bölerek Superonline DoH SNI engelini aşar.
+
+    `timeout` TOPLAM süredir: sunucu her 0,4 sn'de 1 bayt gönderse bile (slowloris) çağrı bu süreyi aşamaz.
+    """
+    deadline = time.monotonic() + timeout
+
+    def _arm() -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("DoH toplam süre sınırı aşıldı")
+        raw.settimeout(remaining)
+
     raw = socket.create_connection((ip, 443), timeout=timeout)
-    raw.settimeout(timeout)
+    _arm()
     try:
         raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
@@ -78,6 +92,7 @@ def query_doh_fragmented_tls(wire_query: bytes, ip: str, sni_host: str, timeout:
         # İlk ClientHello paketini 2-baytlık TCP segmentleriyle gönder (Superonline DPI aşımı)
         client_hello = out_bio.read()
         for i in range(0, len(client_hello), 2):
+            _arm()
             raw.sendall(client_hello[i : i + 2])
 
         # El sıkışmayı tamamla
@@ -87,6 +102,7 @@ def query_doh_fragmented_tls(wire_query: bytes, ip: str, sni_host: str, timeout:
                 break
             except ssl.SSLWantReadError:
                 pending_out = out_bio.read()
+                _arm()
                 if pending_out:
                     raw.sendall(pending_out)
                 chunk = raw.recv(16384)
@@ -105,6 +121,7 @@ def query_doh_fragmented_tls(wire_query: bytes, ip: str, sni_host: str, timeout:
         ).encode("ascii") + wire_query
 
         ssl_obj.write(http_req)
+        _arm()
         raw.sendall(out_bio.read())
 
         plain_chunks: List[bytes] = []
@@ -117,6 +134,7 @@ def query_doh_fragmented_tls(wire_query: bytes, ip: str, sni_host: str, timeout:
                     break
             except ssl.SSLWantReadError:
                 pending_out = out_bio.read()
+                _arm()
                 if pending_out:
                     raw.sendall(pending_out)
                 enc = raw.recv(16384)
@@ -301,23 +319,62 @@ class DoHResolver:
             self._cache.clear()
 
 
-class _UDPServer6(socketserver.ThreadingUDPServer):
+def build_servfail(query: bytes) -> Optional[bytes]:
+    """Sorguya SERVFAIL yanıtı üretir: istemci (Windows) yanıtsız kalıp zaman aşımını beklemesin."""
+    try:
+        resp = dns.message.make_response(dns.message.from_wire(query))
+        resp.set_rcode(dns.rcode.SERVFAIL)
+        return resp.to_wire()
+    except Exception:
+        if len(query) < 12:
+            return None
+        # Ayrıştırılamayan sorgu: soru bölümü olmadan yalın başlık (QR=1, opcode+RD korunur, RA=1, RCODE=2)
+        return query[:2] + bytes([0x80 | (query[2] & 0x79), 0x82]) + b"\x00" * 8
+
+
+def _cache_ttl(resp: bytes) -> Optional[float]:
+    """Önbellek süresi: yanıttaki en küçük TTL (30–600 sn). Önbelleğe alınmaması gereken yanıtlar için None."""
+    try:
+        msg = dns.message.from_wire(resp)
+    except Exception:
+        return None
+    if msg.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
+        return None
+    ttls = [int(rr.ttl) for rr in (*msg.answer, *msg.authority)]
+    ttl = min(ttls) if ttls else 60
+    return float(max(30, min(600, ttl)))
+
+
+class _UDPServer6(socketserver.UDPServer):
     address_family = socket.AF_INET6
 
 
 class LocalDoHForwarder:
-    """127.0.0.1:53 (ve mümkünse [::1]:53) üzerinde dinleyip Windows DNS sorgularını Şifreli Parçalı-DoH ile çözer."""
+    """127.0.0.1:53 (ve mümkünse [::1]:53) üzerinde dinleyip Windows DNS sorgularını Şifreli Parçalı-DoH ile çözer.
+
+    - Sınırlı iş parçacığı: her paket için thread açılmaz; sabit boyutlu havuz + bekleyen iş sınırı.
+    - Aynı soru uçuştayken gelen kopyalar tek DoH isteğinde birleşir (yanıt herkese kendi txid'iyle gider).
+    - LRU önbellek en fazla CACHE_MAX kayıt, TTL yanıttan.
+    - Üst akış başarısızsa / kuyruk doluysa SERVFAIL döner.
+    """
+
+    MAX_WORKERS = 32
+    MAX_PENDING = 512
+    CACHE_MAX = 4096
 
     def __init__(self, doh: DoHResolver, bind_ip: str = "127.0.0.1", port: int = 53, bind_ipv6: bool = False) -> None:
         self.doh = doh
         self.bind_ip = bind_ip
         self.port = port
         self.bind_ipv6 = bind_ipv6
-        self._servers: List[socketserver.ThreadingUDPServer] = []
-        self._wire_cache: Dict[Tuple[bytes, int], Tuple[bytes, float]] = {}
+        self._servers: List[socketserver.UDPServer] = []
+        self._wire_cache: "OrderedDict[Tuple[bytes, int], Tuple[bytes, float]]" = OrderedDict()
+        self._inflight: Dict[Tuple[bytes, int], List[Tuple[bytes, object, socket.socket]]] = {}
+        self._lock = threading.Lock()
+        self._executor: Optional[ThreadPoolExecutor] = None
 
     @property
-    def _udp_server(self) -> Optional[socketserver.ThreadingUDPServer]:
+    def _udp_server(self) -> Optional[socketserver.UDPServer]:
         return self._servers[0] if self._servers else None
 
     @property
@@ -328,28 +385,87 @@ class LocalDoHForwarder:
     def ipv6_active(self) -> bool:
         return len(self._servers) > 1
 
+    @staticmethod
+    def _send(sock: socket.socket, txid: bytes, resp: bytes, addr: object) -> None:
+        try:
+            sock.sendto(txid + resp[2:], addr)
+        except OSError:
+            pass  # sunucu bu sırada durdurulduysa (stop) kapalı sokete yazma hatası beklenir
+
+    def _cache_get(self, key: Tuple[bytes, int], now: float) -> Optional[bytes]:
+        hit = self._wire_cache.get(key)
+        if hit is None:
+            return None
+        if hit[1] <= now:
+            del self._wire_cache[key]
+            return None
+        self._wire_cache.move_to_end(key)
+        return hit[0]
+
+    def _on_query(self, data: bytes, sock: socket.socket, addr: object) -> None:
+        """Sunucu thread'inde çalışır: asla ağ beklemez, yalnızca önbelleğe bakar ve işi havuza bırakır."""
+        if len(data) < 12 or data[2] & 0x80:  # kısa paket veya yanıt (QR=1) -> yok say
+            return
+        txid = data[:2]
+        key = (data[12:], len(data))
+        overloaded = False
+        executor: Optional[ThreadPoolExecutor] = None
+        with self._lock:
+            cached = self._cache_get(key, time.monotonic())
+            if cached is None:
+                waiters = self._inflight.get(key)
+                if waiters is not None:
+                    waiters.append((txid, addr, sock))  # aynı soru zaten soruluyor: birleştir
+                    return
+                executor = self._executor
+                overloaded = executor is None or len(self._inflight) >= self.MAX_PENDING
+                if not overloaded:
+                    self._inflight[key] = [(txid, addr, sock)]
+        if cached is not None:
+            self._send(sock, txid, cached, addr)
+            return
+        if overloaded or executor is None:
+            fail = build_servfail(data)
+            if fail:
+                self._send(sock, txid, fail, addr)
+            return
+        try:
+            executor.submit(self._resolve_job, key, data)
+        except RuntimeError:  # stop() havuzu kapattı
+            with self._lock:
+                self._inflight.pop(key, None)
+
+    def _resolve_job(self, key: Tuple[bytes, int], data: bytes) -> None:
+        resp: Optional[bytes] = None
+        try:
+            resp = self.doh.resolve_wire(data)
+        except Exception:
+            resp = None
+        if not resp or len(resp) < 12:
+            resp = None
+        with self._lock:
+            waiters = self._inflight.pop(key, [])
+            if resp is not None:
+                ttl = _cache_ttl(resp)
+                if ttl is not None:
+                    self._wire_cache[key] = (resp, time.monotonic() + ttl)
+                    self._wire_cache.move_to_end(key)
+                    while len(self._wire_cache) > self.CACHE_MAX:
+                        self._wire_cache.popitem(last=False)
+        if resp is None:
+            resp = build_servfail(data)
+            if resp is None:
+                return
+        for txid, addr, sock in waiters:
+            self._send(sock, txid, resp, addr)
+
     def _make_handler(self):
         outer = self
 
         class _Handler(socketserver.BaseRequestHandler):
             def handle(self) -> None:
                 data, sock = self.request
-                if len(data) < 12:
-                    return
-                txid = data[:2]
-                question_key = (data[12:], len(data))
-                now = time.monotonic()
-                cached = outer._wire_cache.get(question_key)
-                try:
-                    if cached and cached[1] > now:
-                        sock.sendto(txid + cached[0][2:], self.client_address)
-                        return
-                    resp = outer.doh.resolve_wire(data)
-                    if resp and len(resp) >= 12:
-                        outer._wire_cache[question_key] = (resp, now + 180.0)
-                        sock.sendto(txid + resp[2:], self.client_address)
-                except OSError:
-                    pass  # sunucu bu sırada durdurulduysa (stop) kapalı sokete yazma hatası beklenir
+                outer._on_query(data, sock, self.client_address)
 
         return _Handler
 
@@ -358,7 +474,7 @@ class LocalDoHForwarder:
             return True, f"Yerel Şifreli DoH Sunucusu aktif ({self.bind_ip}:{self.port})."
         handler = self._make_handler()
         try:
-            srv = socketserver.ThreadingUDPServer((self.bind_ip, self.port), handler)
+            srv = socketserver.UDPServer((self.bind_ip, self.port), handler)
         except Exception as exc:
             return False, f"{self.bind_ip}:{self.port} açılamadı: {exc}"
         servers = [srv]
@@ -367,8 +483,8 @@ class LocalDoHForwarder:
                 servers.append(_UDPServer6(("::1", self.port), handler))
             except Exception:
                 pass  # IPv6 yoksa yalnızca IPv4 ile devam et
+        self._executor = ThreadPoolExecutor(max_workers=self.MAX_WORKERS, thread_name_prefix="SuperDPI-DoH53")
         for s in servers:
-            s.daemon_threads = True
             threading.Thread(target=s.serve_forever, name="SuperDPI-LocalDoH53", daemon=True).start()
         self._servers = servers
         v6 = " + [::1]" if self.ipv6_active else ""
@@ -382,6 +498,11 @@ class LocalDoHForwarder:
                 s.server_close()
             except Exception:
                 pass
+        with self._lock:
+            executor, self._executor = self._executor, None
+            self._inflight.clear()
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
 
 DNS_RECOVERY_TASK_NAME = "SuperDPI_DNSRecovery"

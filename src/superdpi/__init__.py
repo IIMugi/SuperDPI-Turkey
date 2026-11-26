@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "SuperDPI-Turkey"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 # PyInstaller (.exe) veya kaynak dizin tespiti
 if getattr(sys, "frozen", False):

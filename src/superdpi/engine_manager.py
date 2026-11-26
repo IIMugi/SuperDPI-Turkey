@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from collections import deque
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -153,6 +154,34 @@ def autostart_command() -> str:
     if pythonw.exists():
         return f'"{pythonw}" -m superdpi --minimized --autostart-connect'
     return f'"{PROJECT_ROOT / "Baslat.bat"}" --minimized'
+
+
+def start_stderr_drain(proc: subprocess.Popen, max_lines: int = 50) -> Tuple[threading.Thread, deque]:
+    """Motorun stderr borusunu arka planda sürekli boşaltır; son `max_lines` satırı saklar.
+
+    Okunmayan bir PIPE dolduğunda (Windows'ta ~4 KB) motor bir sonraki stderr yazımında BLOKLANIR ve
+    DPI aşma sessizce durur. Bu yüzden boru her zaman okunur; erken kapanmada hata metni kuyruktan alınır.
+    """
+    tail: deque = deque(maxlen=max_lines)
+
+    def _drain() -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            for raw in iter(stream.readline, b""):
+                tail.append(raw.decode("utf-8", errors="ignore").rstrip())
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_drain, name="SuperDPI-EngineStderr", daemon=True)
+    t.start()
+    return t, tail
 
 
 class EngineManager:
@@ -321,6 +350,7 @@ class EngineManager:
             specs = profile.build_commands()
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             started: List[subprocess.Popen] = []
+            drains: Dict[int, Tuple[threading.Thread, deque]] = {}
 
             try:
                 for spec in specs:
@@ -335,17 +365,15 @@ class EngineManager:
                         creationflags=flags,
                     )
                     started.append(proc)
+                    drains[id(proc)] = start_stderr_drain(proc)
 
                 time.sleep(0.75)
                 for proc in started:
                     rc = proc.poll()
                     if rc is not None:
-                        err_txt = ""
-                        if proc.stderr:
-                            try:
-                                err_txt = proc.stderr.read().decode("utf-8", errors="ignore").strip()
-                            except Exception:
-                                pass
+                        drain_thread, tail = drains[id(proc)]
+                        drain_thread.join(timeout=1.0)
+                        err_txt = " ".join(line for line in tail if line).strip()
                         for p in started:
                             if p.poll() is None:
                                 p.terminate()
