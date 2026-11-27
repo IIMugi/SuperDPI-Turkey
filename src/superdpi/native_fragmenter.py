@@ -1269,7 +1269,6 @@ class NativeSNIFragmenterProxy:
 
         known = self.store.get_strategy(target_host)
         skip_direct = False
-        skip_doh_tcp = False
         known_reason = ""
         if known is not None:
             addr = target_host if known == STRATEGY_DIRECT else await self._resolve_doh_addrs(target_host)
@@ -1282,10 +1281,10 @@ class NativeSNIFragmenterProxy:
             )
             if res is not None:
                 return res
-            # Önceden DIRECT sanılan bir site sonradan engellendiyse aynı DIRECT'i ikinci kez beklemeden keşfet;
-            # DoH IP'sine TCP kurulumu hiç yapılamadıysa aynı ölü IP'ye tekrar TCP zaman aşımı ekleme.
+            # Önceden DIRECT sanılan bir site sonradan engellendiyse aynı DIRECT'i ikinci kez beklemeden keşfet.
+            # Bilinen DPI aşma yöntemi TCP kurulumunda düştüyse keşif onu YENİ bir bağlantıyla bir kez daha dener:
+            # kayıplı SYN geçicidir (bkz. CONNECT_TIMEOUT). Ölü IP'de yalnızca gereksiz SPLIT_FAST denemesi atlanır.
             skip_direct = known == STRATEGY_DIRECT
-            skip_doh_tcp = known != STRATEGY_DIRECT and known_reason in self._TCP_CONNECT_FAIL_REASONS
 
         base = get_base_domain(host_key)
         now = time.monotonic()
@@ -1318,7 +1317,6 @@ class NativeSNIFragmenterProxy:
                 client_hello,
                 base,
                 skip_direct=skip_direct,
-                skip_doh_tcp=skip_doh_tcp,
                 reason_out=reason_box,
             )
             if strategy is None:
@@ -1340,14 +1338,11 @@ class NativeSNIFragmenterProxy:
         client_hello: bytes,
         base: str,
         skip_direct: bool = False,
-        skip_doh_tcp: bool = False,
         reason_out: Optional[list[str]] = None,
     ) -> Tuple[Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]], Optional[str]]:
         """Bilinmeyen siteyi canlı keşfeder: (bağlantı, kaydedilen strateji) döner."""
         t0 = time.perf_counter()
-        doh_task: Optional["asyncio.Future"] = (
-            None if skip_doh_tcp else asyncio.ensure_future(self._resolve_doh_addrs(target_host))
-        )
+        doh_task: "asyncio.Future" = asyncio.ensure_future(self._resolve_doh_addrs(target_host))
         micro_reason = [""]
         direct_reason = [""]
         split_reason = [""]
@@ -1360,7 +1355,6 @@ class NativeSNIFragmenterProxy:
             return r
 
         async def _micro() -> Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]]:
-            assert doh_task is not None
             r, reason = await self._attempt_upstream_tls(
                 await doh_task, target_port, client_hello, STRATEGY_MICRO_2B, timeout=3.8
             )
@@ -1380,15 +1374,6 @@ class NativeSNIFragmenterProxy:
         micro_task: Optional["asyncio.Future"] = None
         settle_later = False
         try:
-            if skip_doh_tcp:
-                # DoH IP'sine TCP hiç kurulamadıysa yalnızca sistem DNS üzerinden DIRECT şansını dene
-                res = await _direct()
-                if res is not None:
-                    return _win(res, STRATEGY_DIRECT, "Açık (Normal İnternet — Dokunulmadı", t0)
-                if reason_out is not None and not reason_out[0]:
-                    reason_out[0] = direct_reason[0]
-                return None, None
-
             if skip_direct:
                 # DIRECT az önce zaten düştü: 0,65 sn beklemeden doğrudan DPI aşma yöntemlerini dene
                 t2 = time.perf_counter()

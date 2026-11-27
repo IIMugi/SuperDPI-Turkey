@@ -1009,13 +1009,51 @@ def test_settings_load_and_save_survive_readonly_dir_and_null_fields(tmp_path, m
     assert isinstance(loaded2.profile_scores, dict)
 
 
+def test_known_micro_retries_after_transient_connect_timeout(monkeypatch):
+    """Bilinen MICRO_2B sitede ilk TCP kurulumu geçici olarak kaybolursa (3 SYN kaybı) keşif MICRO_2B'yi YENİ bir
+    bağlantıyla yeniden denemeli. 984b095'te açılıyordu; 04e13b8'in `skip_doh_tcp` kısayolu yalnızca DIRECT'e bakıp
+    engelli siteyi kapatıyordu — kullanıcının "bir açılıp sonra açılmıyor" şikâyetinin ta kendisi."""
+    hello = mock_client_hello("blocked.example")
 
+    def dpi_like(c):
+        got, parts = b"", 0
+        while len(got) < len(hello):
+            d = c.recv(65536)
+            if not d:
+                return
+            got, parts = got + d, parts + 1
+        if parts == 1:
+            return  # tek parça ClientHello: DPI yakalar, bağlantı kapanır
+        c.sendall(b"\x16\x03\x03\x00\x02\x02\x00")
+        c.recv(1)
 
+    srv = TCPServer(dpi_like)
+    real_open = asyncio.open_connection
+    calls = {"n": 0}
 
+    async def lossy_open(host, port, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            await asyncio.sleep(30)  # yalnızca ilk kurulum kaybolur
+        return await real_open(host, port, **k)
 
+    monkeypatch.setattr(nf.asyncio, "open_connection", lossy_open)
+    proxy = NativeSNIFragmenterProxy(host="127.0.0.1", port=0, set_system_proxy=False)
+    proxy.CONNECT_TIMEOUT = 0.8
+    proxy.store.record_strategy("blocked.example", STRATEGY_MICRO_2B)
 
+    async def fake_doh(h):
+        return "127.0.0.1"
 
+    proxy._resolve_doh = fake_doh
 
+    async def main():
+        res = await proxy._establish_smart_https("blocked.example", srv.port, hello)
+        if res is None:
+            return None
+        res[1].close()
+        return res[2]
 
-
-
+    first = asyncio.run(main())
+    srv.close()
+    assert first is not None and first.startswith(b"\x16\x03"), "geçici kurulum kaybından sonra MICRO_2B yeniden denenmedi"
