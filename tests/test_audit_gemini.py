@@ -1,0 +1,86 @@
+"""Gemini 4 Carbon uçtan uca denetim (2026-11) regresyon testleri."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+import superdpi
+import superdpi.doh_resolver as dr
+import superdpi.engine_manager as em
+import superdpi.game_guard as gg
+import superdpi.native_fragmenter as nf
+import superdpi.scanner as sc
+import superdpi.settings as st
+from superdpi.native_fragmenter import (
+    STRATEGY_DIRECT,
+    STRATEGY_MICRO_2B,
+    STRATEGY_SPLIT_FAST,
+    LearnedDomainStore,
+    NativeSNIFragmenterProxy,
+    WindowsSystemProxyHelper,
+)
+from tests.test_regressions_v1 import TCPServer, _pac_eval, connect_tunnel, mock_client_hello
+
+
+@pytest.fixture(autouse=True)
+def _isolated_audit_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(nf, "LEARNED_DOMAINS_FILE", tmp_path / "learned_domains.json")
+    monkeypatch.setattr(nf, "AUTO_BLOCKED_FILE", tmp_path / "auto_blocked_hosts.txt")
+    monkeypatch.setattr(nf, "SAFE_HOSTS_FILE", tmp_path / "safe_direct_hosts.txt")
+    monkeypatch.setattr(nf, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(dr, "DNS_BACKUP_FILE", tmp_path / "dns_backup.json")
+    monkeypatch.setattr(superdpi, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(superdpi, "CONFIG_FILE", tmp_path / "settings.json")
+    monkeypatch.setattr(st, "CONFIG_FILE", tmp_path / "settings.json")
+    yield tmp_path
+
+
+# ===========================================================================
+# Bulgu 1 (Madde 2): Öğrenilmiş DIRECT alanlarının PAC'a gömülmesi ve alt alan ezmesi
+# ===========================================================================
+def test_pac_endpoint_does_not_bypass_proxy_for_learned_direct():
+    """Bir site ilk gün açıkken DIRECT öğrenilip ertesi gün BTK tarafından engellendiğinde,
+    /proxy.pac o site için 'DIRECT' dönerse tarayıcı proxy'ye hiç uğramaz ve yeniden keşif asla çalışmaz."""
+    proxy = NativeSNIFragmenterProxy(host="127.0.0.1", port=0, set_system_proxy=False)
+    proxy.store.record_strategy("mirror105.example", STRATEGY_DIRECT)
+    proxy.start()
+    try:
+        resp = httpx.get(f"http://127.0.0.1:{proxy.port}/proxy.pac", timeout=3.0)
+        assert resp.status_code == 200
+        routes = _pac_eval(
+            resp.text,
+            ["mirror105.example", "www.mirror105.example", "instagram.com", "www.youtube.com"],
+        )
+        # Sabit yüksek bant genişlikli güvenli siteler PAC'ta DIRECT kalmalı
+        assert routes["instagram.com"] == "DIRECT"
+        assert routes["www.youtube.com"] == "DIRECT"
+        # Dinamik öğrenilmiş DIRECT alan adı proxy üzerinden geçmeli ki sonradan engellenirse kurtarılabilsin
+        assert routes["mirror105.example"].startswith("PROXY "), routes
+        assert routes["www.mirror105.example"].startswith("PROXY "), routes
+    finally:
+        proxy.stop()
+
+
+def test_unblocked_subdomain_does_not_downgrade_blocked_base_domain():
+    """Ana site MICRO_2B olarak kesinleşmişken engelsiz bir alt alan (örn. cdn.) DIRECT açılırsa,
+    ana sitenin ve diğer alt alanların MICRO_2B kuralı DIRECT'e düşürülmemeli."""
+    store = LearnedDomainStore()
+    store.record_strategy("blocked-site.example", STRATEGY_MICRO_2B, provisional=False)
+    assert store.get_strategy("blocked-site.example") == STRATEGY_MICRO_2B
+
+    # Engelsiz CDN alt alanı DIRECT ile açıldı
+    store.record_strategy("cdn.blocked-site.example", STRATEGY_DIRECT, provisional=False)
+
+    assert store.get_strategy("cdn.blocked-site.example") == STRATEGY_DIRECT
+    assert store.get_strategy("blocked-site.example") == STRATEGY_MICRO_2B
+    assert store.get_strategy("www.blocked-site.example") == STRATEGY_MICRO_2B

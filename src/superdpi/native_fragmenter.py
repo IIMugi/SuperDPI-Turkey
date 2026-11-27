@@ -278,14 +278,31 @@ class LearnedDomainStore:
     def record_strategy(self, host: str, strategy: str, provisional: bool = False) -> None:
         """Siteyi stratejiyle öğrenir. `provisional=True`: karar henüz kesin değil (yavaş DIRECT hâlâ sınanıyor) —
         strateji hemen kullanılır ama site, kesinleşene kadar motorun engelli listesine eklenmez."""
-        base = get_base_domain(host)
+        h = host.strip().lower().rstrip(".")
+        base = get_base_domain(h)
         with self._lock:
-            prev = self._routes.get(base)
-            self._routes[base] = strategy
-            was_provisional = base in self._provisional
-            if provisional:
-                self._provisional.add(base)
+            base_prev = self._routes.get(base)
+            was_provisional = base in self._provisional or h in self._provisional
+            # Kök alan kesinleşmiş bir DPI aşma kuralına sahipse, engelsiz bir alt alanın (örn. cdn.)
+            # DIRECT açılması kök alanı ezmemeli; yalnızca o alt alan DIRECT kaydedilir.
+            if (
+                strategy == STRATEGY_DIRECT
+                and h != base
+                and base_prev is not None
+                and base_prev != STRATEGY_DIRECT
+                and base not in self._provisional
+            ):
+                target_key = h
             else:
+                target_key = base
+                if strategy != STRATEGY_DIRECT and h != base:
+                    self._routes.pop(h, None)
+            prev = self._routes.get(target_key)
+            self._routes[target_key] = strategy
+            if provisional:
+                self._provisional.add(target_key)
+            else:
+                self._provisional.discard(target_key)
                 self._provisional.discard(base)
         changed = prev != strategy
         if changed:
@@ -1205,12 +1222,9 @@ class NativeSNIFragmenterProxy:
 
             # Yerel PAC otomatik yapılandırma dosyası isteği (http://127.0.0.1:8881/proxy.pac)
             if method == "GET" and (target == "/proxy.pac" or target.endswith("/proxy.pac")):
-                learned_direct = {
-                    k for k, v in self.store.summary_dict().items() if v == STRATEGY_DIRECT
-                }
-                pac_body = WindowsSystemProxyHelper.build_pac_script(
-                    self.host, self.port, extra_direct_domains=learned_direct
-                )
+                # Öğrenilmiş DIRECT siteler PAC'a gömülmez: sonradan engellenirlerse tarayıcı proxy'ye
+                # hiç uğramayacağı için yeniden keşif çalışmaz. Yüksek trafikli siteler PAC_DIRECT_SUFFIXES'tedir.
+                pac_body = WindowsSystemProxyHelper.build_pac_script(self.host, self.port)
                 resp_hdr = (
                     b"HTTP/1.1 200 OK\r\n"
                     b"Content-Type: application/x-ns-proxy-autoconfig\r\n"
