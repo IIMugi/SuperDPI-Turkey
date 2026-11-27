@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
-superdpi = "superdpi:main"
+superdpi = "superdpi.__main__:main"
 
 [build-system]
 requires = ["uv_build>=0.11.19,<0.12.0"]

@@ -843,6 +843,26 @@ def test_port443_fallback_preserves_nodata_and_nxdomain(monkeypatch):
     assert parsed.rcode() == dns.rcode.NOERROR
 
 
+# ===========================================================================
+# Bulgu 9 (Alan C): CLI giriş noktası, 64-bit GameGuard, Hibrit geri alma, Salt-okunur ayarlar
+# ===========================================================================
+def test_cli_entry_point_resolves_without_import_error():
+    """pyproject.toml [project.scripts] içindeki 'superdpi' konsol giriş noktası hatasız yüklenmeli."""
+    import importlib.metadata
+    import tomllib
+
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    target = pyproject["project"]["scripts"]["superdpi"]
+    mod_name, attr_name = target.split(":", 1)
+    mod = __import__(mod_name, fromlist=[attr_name])
+    assert callable(getattr(mod, attr_name, None)), f"{target} çağrılabilir değil"
+
+    eps = [e for e in importlib.metadata.entry_points(group="console_scripts") if e.name == "superdpi"]
+    if eps:
+        assert callable(eps[0].load())
+
+
+
 
 
 

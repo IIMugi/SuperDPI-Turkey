@@ -57,3 +57,10 @@ def is_admin() -> bool:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Konsol / paket giriş noktası (arayüz modüllerini yalnızca çağrıldığında yükler)."""
+    from superdpi.__main__ import main as _main
+
+    return _main(argv)
