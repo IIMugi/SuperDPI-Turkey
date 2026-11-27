@@ -182,6 +182,156 @@ def find_tls_sni_split_offsets(data: bytes) -> Optional[Tuple[int, int]]:
     return None
 
 
+def _read_der_tlv(buf: bytes, pos: int) -> Optional[Tuple[int, bytes, int]]:
+    if pos + 2 > len(buf):
+        return None
+    tag = buf[pos]
+    lb = buf[pos + 1]
+    cur = pos + 2
+    if lb < 0x80:
+        length = lb
+    else:
+        n_bytes = lb & 0x7F
+        if n_bytes == 0 or n_bytes > 4 or cur + n_bytes > len(buf):
+            return None
+        length = int.from_bytes(buf[cur : cur + n_bytes], "big")
+        cur += n_bytes
+    if cur + length > len(buf):
+        return None
+    return tag, buf[cur : cur + length], cur + length
+
+
+def _cert_host_matches(pattern: str, host: str) -> bool:
+    p = pattern.strip().lower().rstrip(".")
+    h = host.strip().lower().rstrip(".")
+    if not p or not h:
+        return False
+    if p == h:
+        return True
+    if p.startswith("*.") and p.count(".") >= 2:
+        suffix = p[2:]
+        return "." in h and h.split(".", 1)[1] == suffix
+    return False
+
+
+def _x509_der_is_mismatched_or_self_signed(cert_der: bytes, expected_host: str) -> bool:
+    """Yaprak X.509 DER sertifikasının kendinden imzalı veya beklenen alan adıyla uyumsuz olup olmadığını sınar."""
+    outer = _read_der_tlv(cert_der, 0)
+    if outer is None or outer[0] != 0x30:
+        return False
+    tbs_tlv = _read_der_tlv(outer[1], 0)
+    if tbs_tlv is None or tbs_tlv[0] != 0x30:
+        return False
+    tbs = tbs_tlv[1]
+    pos = 0
+    first = _read_der_tlv(tbs, pos)
+    if first is None:
+        return False
+    if first[0] == 0xA0:  # [0] EXPLICIT Version
+        pos = first[2]
+    fields = []
+    for _ in range(5):  # serial, signature, issuer, validity, subject
+        item = _read_der_tlv(tbs, pos)
+        if item is None:
+            return False
+        fields.append(item)
+        pos = item[2]
+    issuer_raw = fields[2][1]
+    subject_raw = fields[4][1]
+    if issuer_raw and issuer_raw == subject_raw:
+        return True  # kendinden imzalı (self-signed) sertifika
+
+    names: list[str] = []
+    # SubjectAltName (OID 2.5.29.17 = 06 03 55 1d 11) içindeki dNSName [2] (0x82) alanları
+    while pos < len(tbs):
+        item = _read_der_tlv(tbs, pos)
+        if item is None:
+            break
+        pos = item[2]
+        if item[0] == 0xA3:  # extensions [3] EXPLICIT SEQUENCE OF Extension
+            ext_seq = _read_der_tlv(item[1], 0)
+            if ext_seq and ext_seq[0] == 0x30:
+                ep = 0
+                while ep < len(ext_seq[1]):
+                    ext = _read_der_tlv(ext_seq[1], ep)
+                    if ext is None:
+                        break
+                    ep = ext[2]
+                    if ext[0] == 0x30 and ext[1].startswith(b"\x06\x03\x55\x1d\x11"):
+                        # OID sonrası opsiyonel BOOLEAN + OCTET STRING (0x04)
+                        op = 5
+                        while op < len(ext[1]):
+                            sub = _read_der_tlv(ext[1], op)
+                            if sub is None:
+                                break
+                            op = sub[2]
+                            if sub[0] == 0x04:
+                                gn_seq = _read_der_tlv(sub[1], 0)
+                                if gn_seq and gn_seq[0] == 0x30:
+                                    gp = 0
+                                    while gp < len(gn_seq[1]):
+                                        gn = _read_der_tlv(gn_seq[1], gp)
+                                        if gn is None:
+                                            break
+                                        gp = gn[2]
+                                        if gn[0] == 0x82:  # dNSName IA5String
+                                            names.append(gn[1].decode("ascii", errors="ignore"))
+
+    # SAN yoksa Subject CommonName (OID 2.5.4.3 = 06 03 55 04 03) yedeği
+    if not names:
+        idx = subject_raw.find(b"\x06\x03\x55\x04\x03")
+        if idx >= 0:
+            cn_tlv = _read_der_tlv(subject_raw, idx + 5)
+            if cn_tlv is not None:
+                names.append(cn_tlv[1].decode("utf-8", errors="ignore"))
+
+    if names and not any(_cert_host_matches(n, expected_host) for n in names):
+        return True
+    return False
+
+
+def tls_flight_is_fake_block(data: bytes, expected_host: str) -> bool:
+    """DIRECT yanıtta gelen 0x16 0x03 kaydının sahte engel sertifikası veya bozuk el sıkışma olup olmadığını denetler."""
+    h = expected_host.strip().strip("[]").lower().rstrip(".")
+    if not h or is_loopback_host(h):
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return False
+    except ValueError:
+        pass
+
+    if len(data) >= 43 and data[0] == 0x16 and data[1] == 0x03 and data[5] != 0x02:
+        return True
+
+    # TLS 1.2 Handshake kayıtlarını yürüyerek açıkta gelen Certificate (0x0b) mesajını incele
+    rec_buf = bytearray()
+    rp = 0
+    while rp + 5 <= len(data):
+        ctype = data[rp]
+        rlen = struct.unpack("!H", data[rp + 3 : rp + 5])[0]
+        body = data[rp + 5 : min(len(data), rp + 5 + rlen)]
+        if ctype == 0x16:
+            rec_buf.extend(body)
+        rp += 5 + rlen
+
+    hp = 0
+    while hp + 4 <= len(rec_buf):
+        htype = rec_buf[hp]
+        hlen = int.from_bytes(rec_buf[hp + 1 : hp + 4], "big")
+        if hp + 4 + hlen > len(rec_buf):
+            break  # yarım kalmış kayıt: yanlış pozitif vermemek için atla
+        hbody = bytes(rec_buf[hp + 4 : hp + 4 + hlen])
+        if htype == 0x0B and len(hbody) >= 6:  # Certificate: total_len(3) + first_cert_len(3) + der
+            first_len = int.from_bytes(hbody[3:6], "big")
+            if 0 < first_len <= len(hbody) - 6:
+                leaf_der = hbody[6 : 6 + first_len]
+                if _x509_der_is_mismatched_or_self_signed(leaf_der, h):
+                    return True
+        hp += 4 + hlen
+    return False
+
+
 class LearnedDomainStore:
     """Hangi sitenin normal açıldığını, hangisinin hangi DPI yöntemiyle açıldığını öğrenip diske kaydeder."""
 
@@ -245,7 +395,8 @@ class LearnedDomainStore:
     def _write_now(self) -> None:
         with self._write_lock:
             with self._lock:
-                payload = dict(self._routes)
+                # Kararı henüz kesinleşmemiş (provisional) kayıtlar diske yazılmaz
+                payload = {k: v for k, v in self._routes.items() if k not in self._provisional}
             try:
                 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
                 tmp = LEARNED_DOMAINS_FILE.with_name(LEARNED_DOMAINS_FILE.name + ".tmp")
@@ -305,7 +456,7 @@ class LearnedDomainStore:
                 self._provisional.discard(target_key)
                 self._provisional.discard(base)
         changed = prev != strategy
-        if changed:
+        if not provisional and (changed or was_provisional):
             self.save()
         if (changed or was_provisional) and not provisional:
             # Eğer engelli bir site keşfedildiyse çekirdek Zapret listesine de ekle
@@ -1000,6 +1151,15 @@ class NativeSNIFragmenterProxy:
                 return None, ("rst" if send_err else "eof")
             # Gerçek bir TLS Handshake yanıtı (0x16 0x03 ...) gelmeli!
             if len(first_resp) >= 5 and first_resp[0] == 0x16 and first_resp[1] == 0x03:
+                if strategy == STRATEGY_DIRECT:
+                    sni_bounds = find_tls_sni_bounds(client_hello)
+                    sni_host = (
+                        client_hello[sni_bounds[0] : sni_bounds[1]].decode("ascii", errors="ignore")
+                        if sni_bounds is not None
+                        else (connect_addr if isinstance(connect_addr, str) else "")
+                    )
+                    if tls_flight_is_fake_block(first_resp, sni_host):
+                        return None, "fake_cert"
                 ok = True
                 return (remote_reader, remote_writer, first_resp), "ok"
             if first_resp[0] == 0x15:

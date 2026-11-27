@@ -364,5 +364,134 @@ def test_failed_https_logs_distinct_reasons_and_respects_privacy(monkeypatch):
     assert any("sh-timeout.example" in ln and "server_hello_timeout" in ln and "ms" in ln for ln in proxy2_logs), proxy2_logs
 
 
+# ===========================================================================
+# Bulgu 6 (Madde 6): Geçici (provisional) kayıtların diske sızmaması ve sahte TLS engel sertifikası
+# ===========================================================================
+def _der_len(b: bytes) -> bytes:
+    n = len(b)
+    if n < 0x80:
+        return bytes([n])
+    enc = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(enc)]) + enc
+
+
+def _der_tlv(tag: int, body: bytes) -> bytes:
+    return bytes([tag]) + _der_len(body) + body
+
+
+def _mock_x509_der(cn: str, san_dns: str, issuer_cn: str) -> bytes:
+    """Test için geçerli ASN.1 DER yapısında minimal X.509 v3 sertifikası üretir."""
+    def _name(common: str) -> bytes:
+        oid_cn = _der_tlv(0x06, b"\x55\x04\x03")
+        val = _der_tlv(0x0C, common.encode("utf-8"))
+        return _der_tlv(0x30, _der_tlv(0x31, _der_tlv(0x30, oid_cn + val)))
+
+    version = _der_tlv(0xA0, _der_tlv(0x02, b"\x02"))
+    serial = _der_tlv(0x02, b"\x01")
+    sig_alg = _der_tlv(0x30, _der_tlv(0x06, b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b"))
+    issuer = _name(issuer_cn)
+    validity = _der_tlv(0x30, _der_tlv(0x17, b"260101000000Z") + _der_tlv(0x17, b"270101000000Z"))
+    subject = _name(cn)
+    spki = _der_tlv(0x30, sig_alg + _der_tlv(0x03, b"\x00\x30\x00"))
+    # SAN Extension (OID 2.5.29.17), GeneralNames -> dNSName [2] (0x82)
+    san_val = _der_tlv(0x30, _der_tlv(0x82, san_dns.encode("ascii")))
+    san_ext = _der_tlv(0x30, _der_tlv(0x06, b"\x55\x1d\x11") + _der_tlv(0x04, san_val))
+    exts = _der_tlv(0xA3, _der_tlv(0x30, san_ext))
+    tbs = _der_tlv(0x30, version + serial + sig_alg + issuer + validity + subject + spki + exts)
+    return _der_tlv(0x30, tbs + sig_alg + _der_tlv(0x03, b"\x00\xAA\xBB"))
+
+
+def _tls12_server_hello_with_cert(cert_der: bytes) -> bytes:
+    sh_body = b"\x03\x03" + (b"\x22" * 32) + b"\x00" + b"\x13\x01" + b"\x00"
+    sh_hs = b"\x02" + len(sh_body).to_bytes(3, "big") + sh_body
+    cert_entry = len(cert_der).to_bytes(3, "big") + cert_der
+    cert_list = len(cert_entry).to_bytes(3, "big") + cert_entry
+    cert_hs = b"\x0b" + len(cert_list).to_bytes(3, "big") + cert_list
+    payload = sh_hs + cert_hs
+    return b"\x16\x03\x03" + len(payload).to_bytes(2, "big") + payload
+
+
+def test_provisional_strategy_not_persisted_to_disk_if_stopped_early(tmp_path):
+    """Yavaş DIRECT sınaması bitmeden proxy kapatılırsa geçici (provisional) MICRO_2B kaydı
+    learned_domains.json dosyasına yazılmamalı."""
+    store = LearnedDomainStore()
+    store.record_strategy("slow-open.example", STRATEGY_MICRO_2B, provisional=True)
+    store.flush()
+    disk = nf.LEARNED_DOMAINS_FILE
+    saved = json.loads(disk.read_text(encoding="utf-8")) if disk.exists() else {}
+    assert "slow-open.example" not in saved, f"Geçici strateji diske sızdı: {saved}"
+
+    # Karar kesinleşince diske yazılmalı
+    store.record_strategy("slow-open.example", STRATEGY_DIRECT, provisional=False)
+    store.flush()
+    saved2 = json.loads(disk.read_text(encoding="utf-8"))
+    assert saved2.get("slow-open.example") == STRATEGY_DIRECT
+
+
+def test_fake_cert_tls_block_page_is_not_learned_as_direct(monkeypatch):
+    """İSS engel sunucusu DIRECT bağlantıda 0x16 0x03 ServerHello + alakasız/sahte sertifika
+    ('uyari.btk.local') döndürdüğünde (hem hızlı hem yavaş _settle_slow_direct yolunda)
+    site yanlışlıkla DIRECT öğrenilmemeli, MICRO_2B ile açılmalı."""
+    hello = mock_client_hello("blocked-target.example")
+    fake_block_flight = _tls12_server_hello_with_cert(
+        _mock_x509_der("uyari.btk.local", "uyari.btk.local", "BTK Uyari Root")
+    )
+    real_cert_flight = _tls12_server_hello_with_cert(
+        _mock_x509_der("blocked-target.example", "*.example", "DigiCert Global G2")
+    )
+    # Düzeltme: geçerli örnekte tam eşleşen SAN kullanalım
+    real_cert_flight = _tls12_server_hello_with_cert(
+        _mock_x509_der("blocked-target.example", "blocked-target.example", "DigiCert Global G2")
+    )
+
+    def block_page_srv(c):
+        c.recv(4096)
+        time.sleep(0.20)  # yavaş DIRECT (_settle_slow_direct yolunu da tetikler)
+        c.sendall(fake_block_flight)
+        time.sleep(0.2)
+
+    def real_origin_srv(c):
+        got = b""
+        while len(got) < len(hello):
+            d = c.recv(65536)
+            if not d:
+                return
+            got += d
+        c.sendall(real_cert_flight)
+        time.sleep(0.2)
+
+    srv_block = TCPServer(block_page_srv)
+    srv_real = TCPServer(real_origin_srv)
+    proxy = NativeSNIFragmenterProxy(host="127.0.0.1", port=0, set_system_proxy=False)
+    proxy.DIRECT_FAST_CHECK = 0.05
+    proxy.doh.resolve_a = lambda host, use_cache=True: ["203.0.113.77"]
+
+    real_open = asyncio.open_connection
+
+    async def routed_open(host, port, **kw):
+        if host == "blocked-target.example":
+            return await real_open("127.0.0.1", srv_block.port, **kw)
+        return await real_open("127.0.0.1", srv_real.port, **kw)
+
+    monkeypatch.setattr(nf.asyncio, "open_connection", routed_open)
+
+    async def run():
+        res = await proxy._establish_smart_https("blocked-target.example", 443, hello)
+        await asyncio.sleep(0.35)  # arka plandaki _settle_slow_direct tamamlansın
+        if res is not None:
+            res[1].close()
+        return res
+
+    try:
+        res = asyncio.run(run())
+    finally:
+        srv_block.close()
+        srv_real.close()
+
+    assert res is not None and res[2] == real_cert_flight
+    assert proxy.store.get_strategy("blocked-target.example") == STRATEGY_MICRO_2B
+
+
+
 
 
