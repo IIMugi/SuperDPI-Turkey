@@ -518,6 +518,12 @@ class WindowsSystemProxyHelper:
     )
     _ctrl_handler_ref = None
     _session_watcher: Optional[threading.Thread] = None
+    _session_hwnd: Optional[int] = None
+    _active_port: int = 8881
+
+    @staticmethod
+    def session_window_class() -> str:
+        return f"SuperDPISessionEndWatcher_{os.getpid()}"
 
     @staticmethod
     def runonce_cleanup_command(port: int = 8881) -> str:
@@ -589,6 +595,7 @@ class WindowsSystemProxyHelper:
 
     @classmethod
     def _register_shutdown_handler(cls, port: int = 8881) -> None:
+        cls._active_port = int(port)
         if os.name != "nt" or cls._ctrl_handler_ref is not None:
             return
         try:
@@ -599,7 +606,7 @@ class WindowsSystemProxyHelper:
             def _on_ctrl(ctrl_type: int) -> int:
                 # CTRL_CLOSE_EVENT(2), CTRL_LOGOFF_EVENT(5), CTRL_SHUTDOWN_EVENT(6)
                 if ctrl_type in (0, 1, 2, 5, 6):
-                    cls.disable_if_ours(port)
+                    cls.disable_if_ours(cls._active_port)
                 return 0
 
             cls._ctrl_handler_ref = handler_type(_on_ctrl)
@@ -662,17 +669,20 @@ class WindowsSystemProxyHelper:
 
         GUI exe'nin konsolu olmadığından SetConsoleCtrlHandler kapanışta hiç çağrılmaz. Bunun yerine görünmez
         üst düzey bir pencere WM_ENDSESSION yayınını yakalar (HWND_MESSAGE pencereleri yayın almaz).
+        Sınıf adına PID eklenir ki başka bir SuperDPI süreciyle FindWindowW / UIPI çakışması yaşanmasın.
         """
+        cls._active_port = int(port)
         if os.name != "nt" or (cls._session_watcher is not None and cls._session_watcher.is_alive()):
             return
+        ready = threading.Event()
 
         def _run() -> None:
             try:
                 import ctypes
                 from ctypes import wintypes
 
-                user32 = ctypes.windll.user32
-                kernel32 = ctypes.windll.kernel32
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
                 LRESULT = ctypes.c_ssize_t
                 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
                 user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -683,13 +693,14 @@ class WindowsSystemProxyHelper:
                     ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                     wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
                 ]
+                kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
                 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
                 WM_ENDSESSION = 0x0016
 
                 def _wndproc(hwnd, msg, wparam, lparam):  # type: ignore[no-untyped-def]
                     if msg == WM_ENDSESSION and wparam:
-                        cls.disable_if_ours(port)
+                        cls.disable_if_ours(cls._active_port)
                         return 0
                     return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
@@ -703,24 +714,29 @@ class WindowsSystemProxyHelper:
 
                 proc = WNDPROC(_wndproc)
                 hinst = kernel32.GetModuleHandleW(None)
+                cls_name = cls.session_window_class()
                 wc = WNDCLASSW()
                 wc.lpfnWndProc = proc
                 wc.hInstance = hinst
-                wc.lpszClassName = "SuperDPISessionEndWatcher"
+                wc.lpszClassName = cls_name
                 user32.RegisterClassW(ctypes.byref(wc))
-                hwnd = user32.CreateWindowExW(0, wc.lpszClassName, "SuperDPI", 0, 0, 0, 0, 0, None, None, hinst, None)
+                hwnd = user32.CreateWindowExW(0, cls_name, "SuperDPI", 0, 0, 0, 0, 0, None, None, hinst, None)
                 if not hwnd:
+                    ready.set()
                     return
                 cls._session_proc_ref = proc  # GC'nin geri çağrıyı toplamasını engelle
+                cls._session_hwnd = int(hwnd)
+                ready.set()
                 msg = wintypes.MSG()
                 while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                     user32.TranslateMessage(ctypes.byref(msg))
                     user32.DispatchMessageW(ctypes.byref(msg))
             except Exception:
-                pass
+                ready.set()
 
         cls._session_watcher = threading.Thread(target=_run, name="SuperDPI-SessionEnd", daemon=True)
         cls._session_watcher.start()
+        ready.wait(timeout=1.0)
 
     @classmethod
     def disable_if_ours(cls, port: int = 8881) -> bool:
@@ -753,10 +769,14 @@ class WindowsSystemProxyHelper:
                     winreg.DeleteValue(key, "AutoConfigURL")
                     changed = True
 
-            # Temiz kapanışta bir sonraki açılış için kurulan RunOnce temizliğine gerek kalmaz
+            # Temiz kapanışta yalnızca bu porta ait RunOnce temizliğini sil (başka porttaki örneğe dokunma)
             try:
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, cls.RUNONCE_PATH, 0, winreg.KEY_SET_VALUE) as rkey:
-                    winreg.DeleteValue(rkey, cls.RUNONCE_VALUE)
+                with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER, cls.RUNONCE_PATH, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
+                ) as rkey:
+                    run_cmd, _ = winreg.QueryValueEx(rkey, cls.RUNONCE_VALUE)
+                    if f":{int(port)}/proxy.pac" in str(run_cmd):
+                        winreg.DeleteValue(rkey, cls.RUNONCE_VALUE)
             except OSError:
                 pass
 

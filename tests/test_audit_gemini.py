@@ -492,6 +492,121 @@ def test_fake_cert_tls_block_page_is_not_learned_as_direct(monkeypatch):
     assert proxy.store.get_strategy("blocked-target.example") == STRATEGY_MICRO_2B
 
 
+# ===========================================================================
+# Bulgu 7 (Madde 8): WM_ENDSESSION pencere çakışması, port closure kilidi ve RunOnce port kontrolü
+# ===========================================================================
+@pytest.mark.skipif(nf.os.name != "nt", reason="Windows'a özgü")
+def test_session_end_watcher_isolated_from_foreign_window_and_tracks_port(monkeypatch):
+    """1) Başka bir süreçte eski sabit 'SuperDPISessionEndWatcher' penceresi açıkken bile
+    bu sürecin kendi kapanış penceresi bulunmalı (UIPI / canlı exe çakışması olmamalı).
+    2) İzleyici başlatıldıktan sonra port değişirse (örn. 9999 -> 8881), WM_ENDSESSION güncel portu temizlemeli."""
+    import ctypes
+    import sys
+
+    foreign_code = (
+        "import ctypes, sys\n"
+        "from ctypes import wintypes\n"
+        "u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32\n"
+        "LRESULT = ctypes.c_ssize_t\n"
+        "WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)\n"
+        "u32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]\n"
+        "u32.DefWindowProcW.restype = LRESULT\n"
+        "u32.CreateWindowExW.restype = wintypes.HWND\n"
+        "u32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,"
+        " ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]\n"
+        "k32.GetModuleHandleW.restype = wintypes.HMODULE\n"
+        "class WC(ctypes.Structure):\n"
+        "    _fields_ = [('style', wintypes.UINT), ('lpfnWndProc', WNDPROC), ('cbClsExtra', ctypes.c_int),"
+        " ('cbWndExtra', ctypes.c_int), ('hInstance', wintypes.HINSTANCE), ('hIcon', wintypes.HICON),"
+        " ('hCursor', wintypes.HANDLE), ('hbrBackground', wintypes.HBRUSH), ('lpszMenuName', wintypes.LPCWSTR), ('lpszClassName', wintypes.LPCWSTR)]\n"
+        "proc = WNDPROC(lambda h, m, w, l: u32.DefWindowProcW(h, m, w, l))\n"
+        "wc = WC(); wc.lpfnWndProc = proc; wc.hInstance = k32.GetModuleHandleW(None); wc.lpszClassName = 'SuperDPISessionEndWatcher'\n"
+        "u32.RegisterClassW(ctypes.byref(wc))\n"
+        "hwnd = u32.CreateWindowExW(0, wc.lpszClassName, 'Foreign', 0, 0, 0, 0, 0, None, None, wc.hInstance, None)\n"
+        "sys.stdout.write(f'{hwnd}\\n'); sys.stdout.flush()\n"
+        "msg = wintypes.MSG()\n"
+        "while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0: u32.DispatchMessageW(ctypes.byref(msg))\n"
+    )
+    foreign_proc = subprocess.Popen([sys.executable, "-c", foreign_code], stdout=subprocess.PIPE, text=True)
+    try:
+        foreign_line = foreign_proc.stdout.readline().strip()
+        assert foreign_line and int(foreign_line) != 0
+
+        calls = []
+        monkeypatch.setattr(
+            WindowsSystemProxyHelper, "disable_if_ours", classmethod(lambda cls, port=8881: calls.append(port))
+        )
+        # Önce 9999, ardından 8881 ile çağrıldığında güncel port (8881) korunmalı
+        WindowsSystemProxyHelper._start_session_end_watcher(9999)
+        WindowsSystemProxyHelper._start_session_end_watcher(8881)
+
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.restype = ctypes.c_void_p
+        cls_name = getattr(WindowsSystemProxyHelper, "session_window_class", lambda: "SuperDPISessionEndWatcher")()
+        hwnd = None
+        for _ in range(50):
+            hwnd = user32.FindWindowW(cls_name, None)
+            if hwnd:
+                break
+            time.sleep(0.05)
+        assert hwnd, "kapanış penceresi bulunamadı"
+        user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+        user32.SendMessageW(hwnd, 0x0016, 1, 0)
+        assert calls == [8881], f"Yanlış pencere veya eski port tetiklendi: {calls}"
+    finally:
+        foreign_proc.kill()
+        foreign_proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(nf.os.name != "nt", reason="Windows'a özgü")
+def test_disable_if_ours_preserves_other_ports_runonce(monkeypatch):
+    """Farklı bir portta (9999) çalışan SuperDPI örneğinin RunOnce kurtarma kaydı,
+    disable_if_ours(8881) çağrıldığında silinmemeli."""
+    import winreg
+
+    reg_store = {
+        (WindowsSystemProxyHelper.REG_PATH, "AutoConfigURL"): ("http://127.0.0.1:9999/proxy.pac", 1),
+        (WindowsSystemProxyHelper.REG_PATH, "ProxyEnable"): (0, 4),
+        (
+            WindowsSystemProxyHelper.RUNONCE_PATH,
+            WindowsSystemProxyHelper.RUNONCE_VALUE,
+        ): (WindowsSystemProxyHelper.runonce_cleanup_command(9999), 1),
+    }
+
+    class FakeKey:
+        def __init__(self, path):
+            self.path = path
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_open(root, path, reserved=0, access=0):
+        return FakeKey(path)
+
+    def fake_query(key, name):
+        if (key.path, name) not in reg_store:
+            raise FileNotFoundError(name)
+        return reg_store[(key.path, name)]
+
+    def fake_delete(key, name):
+        if (key.path, name) not in reg_store:
+            raise FileNotFoundError(name)
+        del reg_store[(key.path, name)]
+
+    monkeypatch.setattr(winreg, "OpenKey", fake_open)
+    monkeypatch.setattr(winreg, "QueryValueEx", fake_query)
+    monkeypatch.setattr(winreg, "DeleteValue", fake_delete)
+    monkeypatch.setattr(WindowsSystemProxyHelper, "_notify_wininet", classmethod(lambda cls: None))
+
+    WindowsSystemProxyHelper.disable_if_ours(8881)
+    assert (WindowsSystemProxyHelper.RUNONCE_PATH, WindowsSystemProxyHelper.RUNONCE_VALUE) in reg_store
+
+
+
 
 
 

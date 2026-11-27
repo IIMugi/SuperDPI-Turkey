@@ -1035,8 +1035,9 @@ def test_windows_shutdown_message_removes_pac(monkeypatch):
     user32 = ctypes.windll.user32
     user32.FindWindowW.restype = ctypes.c_void_p
     hwnd = None
+    cls_name = WindowsSystemProxyHelper.session_window_class()
     for _ in range(50):
-        hwnd = user32.FindWindowW("SuperDPISessionEndWatcher", None)
+        hwnd = user32.FindWindowW(cls_name, None)
         if hwnd:
             break
         time.sleep(0.05)
