@@ -50,9 +50,18 @@ def find_running_protected_game() -> Optional[str]:
     if os.name != "nt":
         return None
     try:
-        k32 = ctypes.windll.kernel32
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+        k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wt.BOOL
+        k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+
         snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if snap == INVALID_HANDLE_VALUE or snap is None:
+        if snap in (None, INVALID_HANDLE_VALUE, -1):
             return None
         try:
             entry = PROCESSENTRY32W()

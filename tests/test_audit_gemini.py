@@ -862,6 +862,67 @@ def test_cli_entry_point_resolves_without_import_error():
         assert callable(eps[0].load())
 
 
+@pytest.mark.skipif(nf.os.name != "nt", reason="Windows'a özgü")
+def test_game_guard_handles_invalid_and_64bit_snapshot_handles(monkeypatch):
+    """64-bit Windows'ta CreateToolhelp32Snapshot restype/argtypes tanımlı olmalı:
+    1) INVALID_HANDLE_VALUE döndüğünde CloseHandle(-1) çağrılmamalı.
+    2) 0x7FFFFFFF üstündeki 64-bit HANDLE değerleri kesilmeden Process32FirstW / CloseHandle'a iletilmeli."""
+    import ctypes
+
+    closed_handles = []
+    seen_first_handles = []
+
+    class FakeFn:
+        def __init__(self, impl):
+            self._impl = impl
+            self.argtypes = None
+            self.restype = ctypes.c_int  # ctypes varsayılanı: işaretli 32-bit c_int!
+
+        def __call__(self, *args):
+            if self.argtypes is None:
+                # argtypes yoksa ctypes 64-bit tam sayıları 32-bit c_int'e sığdırmaya çalışır (OverflowError / kesilme)
+                conv = [ctypes.c_int(a).value if isinstance(a, int) else a for a in args]
+            else:
+                conv = list(args)
+            raw = self._impl(*conv)
+            if self.restype is ctypes.c_int and isinstance(raw, int):
+                return ctypes.c_int(raw & 0xFFFFFFFF).value
+            return raw
+
+    mode = {"fail": True}
+    big_handle = 0x0000000180000104  # > 32-bit signed max
+
+    def fake_snap(flags, pid):
+        return gg.INVALID_HANDLE_VALUE if mode["fail"] else big_handle
+
+    def fake_first(h, entry_ptr):
+        seen_first_handles.append(h)
+        entry = ctypes.cast(entry_ptr, ctypes.POINTER(gg.PROCESSENTRY32W)).contents
+        entry.szExeFile = "cs2.exe"
+        return 1
+
+    class FakeKernel32:
+        CreateToolhelp32Snapshot = FakeFn(fake_snap)
+        Process32FirstW = FakeFn(fake_first)
+        Process32NextW = FakeFn(lambda h, p: 0)
+        CloseHandle = FakeFn(lambda h: closed_handles.append(h) or 1)
+
+    fake_k32 = FakeKernel32()
+    monkeypatch.setattr(gg.ctypes, "WinDLL", lambda name, **kw: fake_k32)
+    monkeypatch.setattr(gg.ctypes.windll, "kernel32", fake_k32, raising=False)
+
+    # 1) INVALID_HANDLE_VALUE durumunda Process32FirstW / CloseHandle hiç çağrılmamalı
+    assert gg.find_running_protected_game() is None
+    assert closed_handles == [], f"Geçersiz handle kapatılmaya çalışıldı: {closed_handles}"
+
+    # 2) 64-bit büyük HANDLE bozulmadan kullanılmalı ve kapatılmalı
+    mode["fail"] = False
+    assert gg.find_running_protected_game() == "Counter-Strike 2"
+    assert seen_first_handles == [big_handle]
+    assert closed_handles == [big_handle]
+
+
+
 
 
 
