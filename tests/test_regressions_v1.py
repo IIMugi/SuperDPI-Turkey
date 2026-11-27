@@ -1110,3 +1110,42 @@ def test_live_forwarder_resolves_through_fragmented_doh():
             assert r.answer, name
     finally:
         fwd.stop()
+
+
+# =========================================================================== v1.0.2: kayıplı SYN
+def test_upstream_survives_two_lost_syns(proxy, monkeypatch):
+    """Sunucuya giden ilk iki SYN kaybolursa Windows üçüncüsünü ~3. saniyede gönderir (0 / 1 / 3 sn).
+    Canlıda görüldü (cdn.turkifsahub.com): bağlantı 2,2 sn'de kesilince sağlam strateji 'başarısız' sayılıyor,
+    yeniden keşif de düşerse site 10 sn reddediliyordu. Gecikmeli ama kurulan bağlantı açılmalı."""
+
+    hello = mock_client_hello("cdn.example")
+
+    def tls_like(c):
+        got = b""
+        while len(got) < len(hello):  # MICRO_2B 2'şer bayt yollar: ClientHello'nun tamamını bekle
+            d = c.recv(65536)
+            if not d:
+                return
+            got += d
+        c.sendall(b"\x16\x03\x03\x00\x02OK")
+        c.recv(1)
+
+    srv = TCPServer(tls_like)
+    real_open = asyncio.open_connection
+
+    async def lossy_open(*a, **k):
+        await asyncio.sleep(3.05)  # iki SYN kaybı
+        return await real_open(*a, **k)
+
+    monkeypatch.setattr(nf.asyncio, "open_connection", lossy_open)
+
+    async def main():
+        res = await proxy._try_upstream_tls("127.0.0.1", srv.port, hello, STRATEGY_MICRO_2B, timeout=3.5)
+        if res is None:
+            return None
+        res[1].close()
+        return res[2]
+
+    first = asyncio.run(main())
+    srv.close()
+    assert first is not None and first.startswith(b"\x16\x03")

@@ -633,6 +633,9 @@ class NativeSNIFragmenterProxy:
     IDLE_TIMEOUT = 300.0  # iki yönde de bu kadar süre veri yoksa tünel kapanır (ölü bağlantı birikmesin)
     DIRECT_FAST_CHECK = 0.65  # DIRECT bu sürede yanıt vermezse paralel olarak DPI aşma da denenir
     FAILED_COOLDOWN = 10.0  # hiçbir yöntemle açılamayan site bu süre boyunca yeniden keşfedilmez
+    # TCP kurulumu için süre. Windows kaybolan SYN'i 1. ve 3. saniyede yeniden gönderir; bazı sunuculara giden yolda
+    # ara ara SYN kaybı oluyor. Süre 3 sn'nin altında olursa sağlam bir strateji "başarısız" sayılır ve site kopar.
+    CONNECT_TIMEOUT = 4.5
 
     def _log(self, msg: str) -> None:
         if self._on_log:
@@ -853,8 +856,9 @@ class NativeSNIFragmenterProxy:
         remote_writer: Optional[asyncio.StreamWriter] = None
         ok = False
         try:
+            # Kurulum süresi strateji sınamasından ayrı: `timeout` yalnızca ServerHello beklemesidir.
             remote_reader, remote_writer = await self._open_upstream(
-                connect_addr, target_port, timeout=min(timeout, 2.2)
+                connect_addr, target_port, timeout=self.CONNECT_TIMEOUT
             )
             sock = remote_writer.get_extra_info("socket")
             if sock is None:
