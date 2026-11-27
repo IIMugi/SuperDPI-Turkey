@@ -635,7 +635,8 @@ class NativeSNIFragmenterProxy:
         self.doh = DoHResolver(timeout=2.8)
         self.store = LearnedDomainStore()
         self.idle_timeout = self.IDLE_TIMEOUT
-        # Aynı kök alan için eşzamanlı keşifler TEK uçuşta birleşir (base -> bulunan strateji veya None)
+        # Aynı tam alan adı için eşzamanlı keşifler TEK uçuşta birleşir (host -> bulunan strateji veya None).
+        # Taban alan yerine tam ad kullanılır ki kayıplı/ölü bir alt alan (örn. cdn.) ana siteyi kilitlemesin.
         self._discoveries: Dict[str, "asyncio.Future[Optional[str]]"] = {}
         self._failed_until: Dict[str, float] = {}
         self._doh_inflight: Dict[str, "asyncio.Future[list]"] = {}
@@ -937,14 +938,15 @@ class NativeSNIFragmenterProxy:
                 return res
             # Eğer önceden DIRECT sanılan bir site sonradan BTK tarafından engellendiyse aşağı düşüp yeniden keşfetsin!
 
-        base = get_base_domain(target_host)
+        host_key = target_host.strip().lower().rstrip(".")
+        base = get_base_domain(host_key)
         now = time.monotonic()
-        if self._failed_until.get(base, 0.0) > now:
-            return None  # az önce hiçbir yöntemle açılamadı: sekmeler aynı ölü siteyi tekrar tekrar denemesin
+        if self._failed_until.get(host_key, 0.0) > now:
+            return None  # az önce hiçbir yöntemle açılamadı: sekmeler aynı ölü hedefi tekrar tekrar denemesin
 
-        leader = self._discoveries.get(base)
+        leader = self._discoveries.get(host_key)
         if leader is not None:
-            # Aynı site için keşif zaten sürüyor: sıraya girip AYNI keşfi baştan yapmak yerine sonucunu bekle,
+            # Aynı hedef için keşif zaten sürüyor: sıraya girip AYNI keşfi baştan yapmak yerine sonucunu bekle,
             # sonra kendi bağlantını bulunan yöntemle aç.
             strategy = await asyncio.shield(leader)
             if strategy is None:
@@ -953,18 +955,18 @@ class NativeSNIFragmenterProxy:
             return await self._try_upstream_tls(addr, target_port, client_hello, strategy, timeout=4.0)
 
         fut: "asyncio.Future[Optional[str]]" = asyncio.get_running_loop().create_future()
-        self._discoveries[base] = fut
+        self._discoveries[host_key] = fut
         strategy: Optional[str] = None
         try:
             res, strategy = await self._discover(target_host, target_port, client_hello, base)
             if strategy is None:
                 if len(self._failed_until) > 2048:
                     self._failed_until = {k: v for k, v in self._failed_until.items() if v > now}
-                self._failed_until[base] = time.monotonic() + self.FAILED_COOLDOWN
+                self._failed_until[host_key] = time.monotonic() + self.FAILED_COOLDOWN
             return res
         finally:
-            if self._discoveries.get(base) is fut:
-                del self._discoveries[base]
+            if self._discoveries.get(host_key) is fut:
+                del self._discoveries[host_key]
             if not fut.done():
                 fut.set_result(strategy)
 

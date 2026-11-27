@@ -84,3 +84,77 @@ def test_unblocked_subdomain_does_not_downgrade_blocked_base_domain():
     assert store.get_strategy("cdn.blocked-site.example") == STRATEGY_DIRECT
     assert store.get_strategy("blocked-site.example") == STRATEGY_MICRO_2B
     assert store.get_strategy("www.blocked-site.example") == STRATEGY_MICRO_2B
+
+
+# ===========================================================================
+# Bulgu 2 (Madde 4): Taban alan soğuması ve keşif liderinin kardeş alt alanları kilitlemesi
+# ===========================================================================
+def test_dead_subdomain_cooldown_does_not_block_main_domain():
+    """Ölü bir alt alanın (cdn.) 10 sn'lik soğumaya girmesi sağlam ana siteyi kilitlememeli."""
+    proxy = NativeSNIFragmenterProxy(host="127.0.0.1", port=0, set_system_proxy=False)
+
+    class DummyWriter:
+        def close(self):
+            pass
+
+    async def fake_doh(h):
+        return h
+
+    async def fake_try(addr, port, hello, strategy, timeout):
+        if "cdn." in addr:
+            return None
+        if strategy == STRATEGY_MICRO_2B:
+            return (None, DummyWriter(), b"\x16\x03\x03\x00\x02OK")
+        return None
+
+    proxy._resolve_doh = fake_doh
+    proxy._try_upstream_tls = fake_try
+
+    async def run():
+        r_cdn = await proxy._establish_smart_https("cdn.cooldown-iso.example", 443, mock_client_hello("cdn.cooldown-iso.example"))
+        assert r_cdn is None
+        # Hemen ardından ana siteye istek: cdn. soğumada diye reddedilmemeli!
+        r_main = await proxy._establish_smart_https("cooldown-iso.example", 443, mock_client_hello("cooldown-iso.example"))
+        return r_main
+
+    res = asyncio.run(run())
+    assert res is not None and res[2].startswith(b"\x16\x03")
+
+
+def test_failing_subdomain_leader_does_not_abort_sibling_follower():
+    """Soğuk açılışta kayıplı alt alan (cdn.) keşif lideri olup None döndüğünde,
+    aynı anda bekleyen sağlam ana site (www.) de düşmemeli."""
+    proxy = NativeSNIFragmenterProxy(host="127.0.0.1", port=0, set_system_proxy=False)
+
+    class DummyWriter:
+        def close(self):
+            pass
+
+    async def fake_doh(h):
+        return h
+
+    async def fake_try(addr, port, hello, strategy, timeout):
+        await asyncio.sleep(0.12)
+        if "cdn." in addr:
+            return None
+        if strategy == STRATEGY_MICRO_2B:
+            return (None, DummyWriter(), b"\x16\x03\x03\x00\x02OK")
+        return None
+
+    proxy._resolve_doh = fake_doh
+    proxy._try_upstream_tls = fake_try
+
+    async def run():
+        t_cdn = asyncio.create_task(
+            proxy._establish_smart_https("cdn.leader-iso.example", 443, mock_client_hello("cdn.leader-iso.example"))
+        )
+        await asyncio.sleep(0.03)
+        t_www = asyncio.create_task(
+            proxy._establish_smart_https("www.leader-iso.example", 443, mock_client_hello("www.leader-iso.example"))
+        )
+        return await asyncio.gather(t_cdn, t_www)
+
+    r_cdn, r_www = asyncio.run(run())
+    assert r_cdn is None
+    assert r_www is not None and r_www[2].startswith(b"\x16\x03")
+
