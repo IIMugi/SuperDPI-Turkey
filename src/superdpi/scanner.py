@@ -308,6 +308,11 @@ class StrategyScanner:
                     self._log("[HIZLI EŞLEŞME] İki tam başarılı Superonline profili doğrulandı, en hızlısı seçiliyor...")
                     break
 
+        if self._cancel_event.is_set():
+            self.engine.stop_all(quiet=True)
+            self._progress(total, total, "Tarama iptal edildi.")
+            return None, all_results
+
         valid = [r for r in all_results if r.control_ok and r.passed_targets > 0]
         if not valid:
             self._progress(total, total, "Tarama tamamlandı — uygun profil bulunamadı.")

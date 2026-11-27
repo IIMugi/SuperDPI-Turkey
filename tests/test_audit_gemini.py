@@ -922,6 +922,71 @@ def test_game_guard_handles_invalid_and_64bit_snapshot_handles(monkeypatch):
     assert closed_handles == [big_handle]
 
 
+def test_hybrid_profile_stops_native_proxy_when_kernel_engine_fails(monkeypatch):
+    """Hibrit profilde (smart_autopilot_plus_voice) önce yerel proxy başlar; ardından winws.exe
+    başlatılamazsa yerel proxy kapatılmalı ve is_running False dönmeli."""
+    monkeypatch.setattr(em, "is_admin", lambda: True)
+    monkeypatch.setattr(em.EngineManager, "engines_installed", staticmethod(lambda: (True, "ok")))
+    monkeypatch.setattr(em.EngineManager, "verify_profile_integrity", staticmethod(lambda prof: (True, "ok")))
+    monkeypatch.setattr(em.EngineManager, "cleanup_conflicting_services", lambda self, unload_driver=False: None)
+    monkeypatch.setattr(em.WindowsSystemProxyHelper, "disable_if_ours", classmethod(lambda cls, port=8881: True))
+
+    orig_init = em.NativeSNIFragmenterProxy.__init__
+
+    def port0_init(self, host="127.0.0.1", port=8881, **kw):
+        orig_init(self, host=host, port=0, **kw)
+
+    monkeypatch.setattr(em.NativeSNIFragmenterProxy, "__init__", port0_init)
+    monkeypatch.setattr(em.subprocess, "Popen", lambda *a, **k: (_ for _ in ()).throw(OSError("WinError 225")))
+
+    mgr = em.EngineManager()
+    ok, _msg = mgr.start_profile("smart_autopilot_plus_voice", set_system_proxy=False, quiet=True)
+    try:
+        assert not ok
+        assert not mgr.is_running, "Başarısız hibrit başlatma sonrasında yerel proxy açık kaldı"
+        assert mgr._native_proxy is None
+    finally:
+        mgr.stop_all(quiet=True)
+
+
+def test_cancelled_scan_does_not_activate_profile(monkeypatch):
+    """Kullanıcı taramayı iptal ettiğinde (scanner.cancel()), daha önce denenen profillerden biri
+    başarılı olmuş olsa bile tarayıcı sonunda profili ve sistem proxy'sini başlatmamalı."""
+    started_with_sys_proxy = []
+
+    class FakeEngine:
+        def stop_all(self, unload_driver=False, quiet=False):
+            pass
+
+        def start_profile(self, pid, set_system_proxy=True, quiet=False):
+            if set_system_proxy:
+                started_with_sys_proxy.append(pid)
+            return True, "ok"
+
+    class FakeDoH:
+        def check_dns_hijacking(self, domain="discord.com"):
+            return dr.DNSCheckResult(domain=domain, doh_ips=["1.2.3.4"], system_ips=["1.2.3.4"], hijacked=False, detail="ok")
+
+    scanner = sc.StrategyScanner(FakeEngine(), FakeDoH())
+    monkeypatch.setattr(sc, "is_admin", lambda: False)
+    monkeypatch.setattr(sc.time, "sleep", lambda s: None)
+
+    calls = {"n": 0}
+
+    def fake_test_conn(domains, use_doh_fallback=False, proxy_url=None):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            # İlk profilin hedef testi biterken kullanıcı iptal etti
+            scanner.cancel()
+        return [sc.SiteProbeResult(domain=d, reachable=True, latency_ms=50.0, detail="HTTP 200") for d in domains]
+
+    monkeypatch.setattr(scanner, "test_current_connection", fake_test_conn)
+    best, _all = scanner.run_auto_scan(["discord.com"], auto_apply_doh=False, stop_on_perfect=False)
+    assert best is None, f"İptal edilen tarama kazanan profil döndürdü: {best}"
+    assert started_with_sys_proxy == [], f"İptal edilen tarama sistem proxy'sini açtı: {started_with_sys_proxy}"
+
+
+
 
 
 

@@ -334,6 +334,7 @@ class EngineManager:
                     self.log("[İndirici] Çekirdek motorları eksik, GitHub resmi depolarından otomatik indiriliyor...")
                 ok_eng, eng_msg = self.ensure_engines_downloaded()
                 if not ok_eng:
+                    self.stop_all(quiet=True)
                     return False, eng_msg
 
             # Yönetici yetkisiyle çalıştırmadan ÖNCE ikili dosyaları ve sürücüyü doğrula
@@ -377,6 +378,7 @@ class EngineManager:
                         for p in started:
                             if p.poll() is None:
                                 p.terminate()
+                        self.stop_all(quiet=True)
                         return False, f"Motor erken kapandı (Kod {rc}). {err_txt[:180]}"
 
                 self._procs = started
@@ -390,6 +392,7 @@ class EngineManager:
                         p.terminate()
                     except Exception:
                         pass
+                self.stop_all(quiet=True)
                 return False, f"Motor başlatma hatası: {exc}"
 
     def stop_all(self, unload_driver: bool = False, quiet: bool = False) -> None:
