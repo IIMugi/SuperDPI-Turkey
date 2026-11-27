@@ -279,4 +279,90 @@ def test_known_direct_failure_skips_second_direct_wait():
     assert proxy.store.get_strategy("newly-blocked.example") == STRATEGY_MICRO_2B
 
 
+# ===========================================================================
+# Bulgu 5 (Madde 1): Başarısız bağlantıların gizlilik dostu neden + ms ile loglanması
+# ===========================================================================
+def test_failed_https_logs_distinct_reasons_and_respects_privacy(monkeypatch):
+    """_establish_smart_https None döndüğünde ve DoH boş dönüp sistem DNS'ine düştüğünde,
+    yalnızca (alan adı + neden + ms) loglanmalı; kurulum zaman aşımı, RST, TLS alert,
+    sahte HTTP yanıtı, ServerHello zaman aşımı ve soğuma reddi birbirinden ayırt edilmeli."""
+    logs: list[str] = []
+    proxy = NativeSNIFragmenterProxy(host="127.0.0.1", port=0, set_system_proxy=False, on_log=logs.append)
+    proxy.CONNECT_TIMEOUT = 0.25
+    proxy.DIRECT_FAST_CHECK = 0.05
+
+    # 1) DoH boş dönüp sistem DNS'ine düşme + kurulum zaman aşımı
+    proxy.doh.resolve_a = lambda host, use_cache=True: []
+
+    async def timeout_open(host, port, timeout):
+        await asyncio.sleep(timeout)
+        raise TimeoutError("syn timeout")
+
+    monkeypatch.setattr(proxy, "_open_upstream", timeout_open)
+    res = asyncio.run(proxy._establish_smart_https("ct-host.example", 443, mock_client_hello("ct-host.example")))
+    assert res is None
+    assert any("ct-host.example" in ln and "doh_empty" in ln and "ms" in ln for ln in logs), logs
+    assert any("ct-host.example" in ln and "connect_timeout" in ln and "ms" in ln for ln in logs), logs
+
+    # 2) Soğuma reddi (aynı hedef hemen tekrar istendiğinde)
+    logs.clear()
+    res = asyncio.run(proxy._establish_smart_https("ct-host.example", 443, mock_client_hello("ct-host.example")))
+    assert res is None
+    assert any("ct-host.example" in ln and "cooldown" in ln and "ms" in ln for ln in logs), logs
+
+    # 3) TLS Alert, Sahte HTTP, RST ve ServerHello zaman aşımı (gerçek yerel TCP sunucularıyla)
+    proxy2_logs: list[str] = []
+    proxy2 = NativeSNIFragmenterProxy(host="127.0.0.1", port=0, set_system_proxy=False, on_log=proxy2_logs.append)
+    proxy2.DIRECT_FAST_CHECK = 0.05
+    proxy2.doh.resolve_a = lambda host, use_cache=True: ["127.0.0.1"]
+
+    cases = [
+        ("alert-host.example", lambda c: (c.recv(4096), c.sendall(b"\x15\x03\x03\x00\x02\x02\x28")), "tls_alert"),
+        ("http-host.example", lambda c: (c.recv(4096), c.sendall(b"HTTP/1.1 451 Blocked\r\n\r\n")), "fake_http"),
+        (
+            "rst-host.example",
+            lambda c: (
+                c.recv(4096),
+                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00"),
+                c.close(),
+            ),
+            "rst",
+        ),
+    ]
+    for domain, handler, expected_reason in cases:
+        proxy2_logs.clear()
+        srv = TCPServer(handler)
+        try:
+            r = asyncio.run(proxy2._establish_smart_https(domain, srv.port, mock_client_hello(domain)))
+        finally:
+            srv.close()
+        assert r is None
+        assert any(domain in ln and expected_reason in ln and "ms" in ln for ln in proxy2_logs), (
+            domain,
+            expected_reason,
+            proxy2_logs,
+        )
+        # Gizlilik: IP adresi (127.0.0.1) veya ham HTTP metni (451 Blocked) loga sızmamalı
+        for ln in proxy2_logs:
+            assert "127.0.0.1" not in ln and "451 Blocked" not in ln, ln
+
+    # 4) ServerHello zaman aşımı (akıllı oto-pilot kapalıyken kısa timeout ile hızlı doğrula)
+    proxy2.smart_autopilot = False
+    proxy2_logs.clear()
+    srv_silent = TCPServer(lambda c: (c.recv(4096), time.sleep(6.0)))
+    try:
+        orig_try = proxy2._attempt_upstream_tls
+
+        async def fast_sh_try(addr, port, ch, strat, timeout):
+            return await orig_try(addr, port, ch, strat, 0.25)
+
+        monkeypatch.setattr(proxy2, "_attempt_upstream_tls", fast_sh_try)
+        r = asyncio.run(proxy2._establish_smart_https("sh-timeout.example", srv_silent.port, mock_client_hello("sh-timeout.example")))
+    finally:
+        srv_silent.close()
+    assert r is None
+    assert any("sh-timeout.example" in ln and "server_hello_timeout" in ln and "ms" in ln for ln in proxy2_logs), proxy2_logs
+
+
+
 

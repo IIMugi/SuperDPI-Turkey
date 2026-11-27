@@ -834,7 +834,10 @@ class NativeSNIFragmenterProxy:
         loop = asyncio.get_running_loop()
         key = target_host.strip().lower().rstrip(".")
         fut = self._doh_inflight.get(key)
+        created = False
+        t_doh = time.perf_counter()
         if fut is None:
+            created = True
             fut = loop.run_in_executor(self._doh_executor, self.doh.resolve_a, key, True)
             self._doh_inflight[key] = fut
 
@@ -849,6 +852,9 @@ class NativeSNIFragmenterProxy:
             raise
         except Exception:
             ips = []
+        if not ips and created:
+            doh_ms = int((time.perf_counter() - t_doh) * 1000)
+            self._log(f"[DoH] {key} -> doh_empty ({doh_ms} ms)")
         return list(ips) if ips else []
 
     async def _resolve_doh(self, target_host: str) -> str:
@@ -962,18 +968,36 @@ class NativeSNIFragmenterProxy:
             if sock is None:
                 return None, "connect_error"
 
+            def _classify_payload(buf: bytes) -> Optional[str]:
+                if not buf:
+                    return None
+                if buf[0] == 0x15:
+                    return "tls_alert"
+                if buf.startswith(b"HTTP/") or b"<html" in buf[:256].lower():
+                    return "fake_http"
+                return None
+
+            send_err = False
             try:
                 await self._send_with_strategy(sock, remote_writer, client_hello, strategy)
-                first_resp = await asyncio.wait_for(remote_reader.read(16384), timeout=timeout)
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError):
+                send_err = True
+
+            try:
+                first_resp = await asyncio.wait_for(
+                    remote_reader.read(16384), timeout=0.05 if send_err else timeout
+                )
             except (asyncio.TimeoutError, TimeoutError):
-                return None, "server_hello_timeout"
-            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
-                return None, "rst"
-            except Exception:
-                return None, "rst"
+                early = _classify_payload(bytes(getattr(remote_reader, "_buffer", b"")))
+                return None, (early or ("rst" if send_err else "server_hello_timeout"))
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, Exception):
+                # DPI cihazları sıklıkla sahte HTTP yanıtı veya TLS Alert gönderip hemen arkasından RST basar;
+                # StreamReader.read() tamponda veri varken bile önce istisna fırlattığı için tampona bakılır.
+                early = _classify_payload(bytes(getattr(remote_reader, "_buffer", b"")))
+                return None, (early or "rst")
 
             if not first_resp:
-                return None, "eof"
+                return None, ("rst" if send_err else "eof")
             # Gerçek bir TLS Handshake yanıtı (0x16 0x03 ...) gelmeli!
             if len(first_resp) >= 5 and first_resp[0] == 0x16 and first_resp[1] == 0x03:
                 ok = True
@@ -1024,13 +1048,26 @@ class NativeSNIFragmenterProxy:
         self, target_host: str, target_port: int, client_hello: bytes
     ) -> Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]]:
         """Site daha önce öğrenildiyse doğrudan o yöntemi kullanır; bilinmiyorsa canlı keşfeder!"""
+        t_start = time.perf_counter()
+        host_key = target_host.strip().lower().rstrip(".")
+
+        def _log_fail(reason: str) -> None:
+            ms = int((time.perf_counter() - t_start) * 1000)
+            self._log(f"[Bağlantı] {host_key} -> {reason or 'failed'} ({ms} ms)")
+
         if not self.smart_autopilot:
             addrs = await self._resolve_doh_addrs(target_host)
-            return await self._try_upstream_tls(addrs, target_port, client_hello, STRATEGY_MICRO_2B, timeout=4.5)
+            res, reason = await self._attempt_upstream_tls(
+                addrs, target_port, client_hello, STRATEGY_MICRO_2B, timeout=4.5
+            )
+            if res is None:
+                _log_fail(reason)
+            return res
 
         known = self.store.get_strategy(target_host)
         skip_direct = False
         skip_doh_tcp = False
+        known_reason = ""
         if known is not None:
             addr = target_host if known == STRATEGY_DIRECT else await self._resolve_doh_addrs(target_host)
             res, known_reason = await self._attempt_upstream_tls(
@@ -1047,10 +1084,10 @@ class NativeSNIFragmenterProxy:
             skip_direct = known == STRATEGY_DIRECT
             skip_doh_tcp = known != STRATEGY_DIRECT and known_reason in self._TCP_CONNECT_FAIL_REASONS
 
-        host_key = target_host.strip().lower().rstrip(".")
         base = get_base_domain(host_key)
         now = time.monotonic()
         if self._failed_until.get(host_key, 0.0) > now:
+            _log_fail("cooldown")
             return None  # az önce hiçbir yöntemle açılamadı: sekmeler aynı ölü hedefi tekrar tekrar denemesin
 
         leader = self._discoveries.get(host_key)
@@ -1059,21 +1096,33 @@ class NativeSNIFragmenterProxy:
             # sonra kendi bağlantını bulunan yöntemle aç.
             strategy = await asyncio.shield(leader)
             if strategy is None:
+                _log_fail("discovery_failed")
                 return None
             addr = target_host if strategy == STRATEGY_DIRECT else await self._resolve_doh_addrs(target_host)
-            return await self._try_upstream_tls(addr, target_port, client_hello, strategy, timeout=4.0)
+            res, fol_reason = await self._attempt_upstream_tls(addr, target_port, client_hello, strategy, timeout=4.0)
+            if res is None:
+                _log_fail(fol_reason)
+            return res
 
         fut: "asyncio.Future[Optional[str]]" = asyncio.get_running_loop().create_future()
         self._discoveries[host_key] = fut
         strategy: Optional[str] = None
+        reason_box = [known_reason]
         try:
             res, strategy = await self._discover(
-                target_host, target_port, client_hello, base, skip_direct=skip_direct, skip_doh_tcp=skip_doh_tcp
+                target_host,
+                target_port,
+                client_hello,
+                base,
+                skip_direct=skip_direct,
+                skip_doh_tcp=skip_doh_tcp,
+                reason_out=reason_box,
             )
             if strategy is None:
                 if len(self._failed_until) > 2048:
                     self._failed_until = {k: v for k, v in self._failed_until.items() if v > now}
                 self._failed_until[host_key] = time.monotonic() + self.FAILED_COOLDOWN
+                _log_fail(reason_box[0] or known_reason or "failed")
             return res
         finally:
             if self._discoveries.get(host_key) is fut:
@@ -1089,6 +1138,7 @@ class NativeSNIFragmenterProxy:
         base: str,
         skip_direct: bool = False,
         skip_doh_tcp: bool = False,
+        reason_out: Optional[list[str]] = None,
     ) -> Tuple[Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]], Optional[str]]:
         """Bilinmeyen siteyi canlı keşfeder: (bağlantı, kaydedilen strateji) döner."""
         t0 = time.perf_counter()
@@ -1096,6 +1146,15 @@ class NativeSNIFragmenterProxy:
             None if skip_doh_tcp else asyncio.ensure_future(self._resolve_doh_addrs(target_host))
         )
         micro_reason = [""]
+        direct_reason = [""]
+        split_reason = [""]
+
+        async def _direct() -> Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]]:
+            r, reason = await self._attempt_upstream_tls(
+                target_host, target_port, client_hello, STRATEGY_DIRECT, timeout=3.5
+            )
+            direct_reason[0] = reason
+            return r
 
         async def _micro() -> Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]]:
             assert doh_task is not None
@@ -1120,11 +1179,11 @@ class NativeSNIFragmenterProxy:
         try:
             if skip_doh_tcp:
                 # DoH IP'sine TCP hiç kurulamadıysa yalnızca sistem DNS üzerinden DIRECT şansını dene
-                res = await self._try_upstream_tls(
-                    target_host, target_port, client_hello, STRATEGY_DIRECT, timeout=3.5
-                )
+                res = await _direct()
                 if res is not None:
                     return _win(res, STRATEGY_DIRECT, "Açık (Normal İnternet — Dokunulmadı", t0)
+                if reason_out is not None and not reason_out[0]:
+                    reason_out[0] = direct_reason[0]
                 return None, None
 
             if skip_direct:
@@ -1135,9 +1194,7 @@ class NativeSNIFragmenterProxy:
                     return _win(res, STRATEGY_MICRO_2B, "ENGEL AŞILDI! (2-Bayt Mikro-Parçalama", t2)
             else:
                 # 1) Önce NORMAL İNTERNET (DIRECT). Sadece yavaşsa 0,65 sn sonra DPI aşma paralel yarışır.
-                direct_task = asyncio.ensure_future(
-                    self._try_upstream_tls(target_host, target_port, client_hello, STRATEGY_DIRECT, timeout=3.5)
-                )
+                direct_task = asyncio.ensure_future(_direct())
                 done, _ = await asyncio.wait({direct_task}, timeout=self.DIRECT_FAST_CHECK)
                 if direct_task in done:
                     res = direct_task.result()
@@ -1175,11 +1232,14 @@ class NativeSNIFragmenterProxy:
             # 3) Yedek: Hızlı 3-Parça SNI Bölme (yalnızca DoH hedefine TCP kurulabildiyse anlamlıdır)
             if micro_reason[0] not in self._TCP_CONNECT_FAIL_REASONS and doh_task is not None:
                 t1 = time.perf_counter()
-                res = await self._try_upstream_tls(
+                res, s_reason = await self._attempt_upstream_tls(
                     await doh_task, target_port, client_hello, STRATEGY_SPLIT_FAST, timeout=1.8
                 )
+                split_reason[0] = s_reason
                 if res is not None:
                     return _win(res, STRATEGY_SPLIT_FAST, "ENGEL AŞILDI! (Hızlı SNI Bölme", t1)
+            if reason_out is not None:
+                reason_out[0] = micro_reason[0] or split_reason[0] or direct_reason[0] or reason_out[0]
             return None, None
         finally:
             for task in (direct_task, micro_task):
