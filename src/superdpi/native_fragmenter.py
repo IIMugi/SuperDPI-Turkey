@@ -763,17 +763,13 @@ class NativeSNIFragmenterProxy:
     def _is_self_endpoint(self, host: str, port: int) -> bool:
         return int(port) == int(self.port) and is_loopback_host(str(host))
 
-    async def _open_upstream(
-        self, host: str, port: int, timeout: float
+    async def _open_single_upstream(
+        self, host: str, port: int
     ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        """Tüm üst bağlantılar buradan açılır: proxy'nin kendine bağlanmasını (döngü) engeller."""
         if self._is_self_endpoint(host, port):
             raise SelfLoopError(f"{host}:{port} proxy'nin kendisi")
         # Happy Eyeballs (RFC 8305): IPv6 adresi reddedilir/kara deliğe düşerse 250 ms sonra IPv4 de yarışır.
-        # Yoksa Windows'ta reddedilen her ::1 / bozuk IPv6 denemesi bağlantıya ~2 sn (kara delikte 21 sn) ekler.
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port, happy_eyeballs_delay=0.25), timeout=timeout
-        )
+        reader, writer = await asyncio.open_connection(host, port, happy_eyeballs_delay=0.25)
         # DNS ile 127.0.0.1'e çözülen adlar (örn. localtest.me) için bağlantı sonrası kontrol
         peer = writer.get_extra_info("peername")
         if peer and self._is_self_endpoint(str(peer[0]), int(peer[1])):
@@ -781,9 +777,60 @@ class NativeSNIFragmenterProxy:
             raise SelfLoopError(f"{host}:{port} -> proxy'nin kendisi ({peer[0]})")
         return reader, writer
 
-    async def _resolve_doh(self, target_host: str) -> str:
-        """DoH ile çözer. Kendi thread havuzunu kullanır (varsayılan havuzdaki getaddrinfo aç kalmasın) ve
-        aynı ad için uçuştaki çözümlemeleri birleştirir."""
+    async def _open_upstream(
+        self, host: "str | Tuple[str, ...] | list[str]", port: int, timeout: float
+    ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Tüm üst bağlantılar buradan açılır: proxy'nin kendine bağlanmasını (döngü) engeller ve
+        çoklu DoH IP'si varsa Happy Eyeballs (300 ms kademeli yarış) ile sağlam IP'yi seçer."""
+        if isinstance(host, str):
+            return await asyncio.wait_for(self._open_single_upstream(host, port), timeout=timeout)
+        candidates = [str(h) for h in host if h][:4]
+        if not candidates:
+            raise OSError("Üst bağlantı adresi boş")
+        if len(candidates) == 1:
+            return await asyncio.wait_for(self._open_single_upstream(candidates[0], port), timeout=timeout)
+
+        async def _race_candidates() -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            pending: Set["asyncio.Task[Tuple[asyncio.StreamReader, asyncio.StreamWriter]]"] = set()
+            winner_pair: Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter]] = None
+            last_exc: Optional[BaseException] = None
+            idx = 0
+            try:
+                while idx < len(candidates) or pending:
+                    if idx < len(candidates):
+                        pending.add(asyncio.create_task(self._open_single_upstream(candidates[idx], port)))
+                        idx += 1
+                    wait_sec = 0.30 if idx < len(candidates) else None
+                    done, pending = await asyncio.wait(
+                        pending, timeout=wait_sec, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for d in done:
+                        if d.cancelled():
+                            continue
+                        exc = d.exception()
+                        if exc is None:
+                            winner_pair = d.result()
+                            return winner_pair
+                        last_exc = exc
+                        if isinstance(exc, SelfLoopError):
+                            raise exc
+                raise last_exc or OSError("Tüm DoH IP'lerine bağlantı başarısız")
+            finally:
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    leftovers = await asyncio.gather(*pending, return_exceptions=True)
+                    for item in leftovers:
+                        if isinstance(item, tuple) and len(item) == 2 and item is not winner_pair:
+                            try:
+                                item[1].close()
+                            except Exception:
+                                pass
+
+        return await asyncio.wait_for(_race_candidates(), timeout=timeout)
+
+    async def _resolve_doh_list(self, target_host: str) -> list[str]:
+        """DoH ile tüm A kayıtlarını çözer; uçuştaki aynı ad sorgularını birleştirir."""
         loop = asyncio.get_running_loop()
         key = target_host.strip().lower().rstrip(".")
         fut = self._doh_inflight.get(key)
@@ -802,7 +849,21 @@ class NativeSNIFragmenterProxy:
             raise
         except Exception:
             ips = []
+        return list(ips) if ips else []
+
+    async def _resolve_doh(self, target_host: str) -> str:
+        """Geriye dönük uyumlu tek-adres DoH çözümleyici."""
+        ips = await self._resolve_doh_list(target_host)
         return ips[0] if ips else target_host
+
+    async def _resolve_doh_addrs(self, target_host: str) -> "str | Tuple[str, ...]":
+        """Çoklu DoH IP'lerini döndürür (ilk IP ölü/kayıplı ise yedek IP'ler de yarışır)."""
+        if "_resolve_doh" in self.__dict__:
+            return await self._resolve_doh(target_host)
+        ips = await self._resolve_doh_list(target_host)
+        if not ips:
+            return target_host
+        return ips[0] if len(ips) == 1 else tuple(ips[:4])
 
     async def _send_with_strategy(
         self, sock: socket.socket, writer: asyncio.StreamWriter, chunk: bytes, strategy: str
@@ -921,12 +982,12 @@ class NativeSNIFragmenterProxy:
     ) -> Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]]:
         """Site daha önce öğrenildiyse doğrudan o yöntemi kullanır; bilinmiyorsa canlı keşfeder!"""
         if not self.smart_autopilot:
-            ip = await self._resolve_doh(target_host)
-            return await self._try_upstream_tls(ip, target_port, client_hello, STRATEGY_MICRO_2B, timeout=4.5)
+            addrs = await self._resolve_doh_addrs(target_host)
+            return await self._try_upstream_tls(addrs, target_port, client_hello, STRATEGY_MICRO_2B, timeout=4.5)
 
         known = self.store.get_strategy(target_host)
         if known is not None:
-            addr = target_host if known == STRATEGY_DIRECT else await self._resolve_doh(target_host)
+            addr = target_host if known == STRATEGY_DIRECT else await self._resolve_doh_addrs(target_host)
             res = await self._try_upstream_tls(
                 addr,
                 target_port,
@@ -951,7 +1012,7 @@ class NativeSNIFragmenterProxy:
             strategy = await asyncio.shield(leader)
             if strategy is None:
                 return None
-            addr = target_host if strategy == STRATEGY_DIRECT else await self._resolve_doh(target_host)
+            addr = target_host if strategy == STRATEGY_DIRECT else await self._resolve_doh_addrs(target_host)
             return await self._try_upstream_tls(addr, target_port, client_hello, strategy, timeout=4.0)
 
         fut: "asyncio.Future[Optional[str]]" = asyncio.get_running_loop().create_future()
@@ -976,7 +1037,7 @@ class NativeSNIFragmenterProxy:
         """Bilinmeyen siteyi canlı keşfeder: (bağlantı, kaydedilen strateji) döner."""
         t0 = time.perf_counter()
         # DoH çözümlemesini arka planda paralel başlat (DIRECT takılırsa 0ms bekleme kazandırır!)
-        doh_task = asyncio.ensure_future(self._resolve_doh(target_host))
+        doh_task = asyncio.ensure_future(self._resolve_doh_addrs(target_host))
 
         async def _micro() -> Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]]:
             return await self._try_upstream_tls(
@@ -1296,9 +1357,9 @@ class NativeSNIFragmenterProxy:
                 else:
                     if self._is_self_endpoint(target_host, target_port):
                         raise SelfLoopError(target_host)
-                    resolved_ip = await self._resolve_doh(target_host)
+                    resolved_addrs = await self._resolve_doh_addrs(target_host)
                     remote_reader, remote_writer = await self._open_upstream(
-                        resolved_ip, target_port, timeout=5.0
+                        resolved_addrs, target_port, timeout=5.0
                     )
                     remote_writer.write(rewrite_http_request_header(header, obfuscate_host=True))
                     await remote_writer.drain()

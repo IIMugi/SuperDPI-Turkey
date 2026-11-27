@@ -158,3 +158,54 @@ def test_failing_subdomain_leader_does_not_abort_sibling_follower():
     assert r_cdn is None
     assert r_www is not None and r_www[2].startswith(b"\x16\x03")
 
+
+# ===========================================================================
+# Bulgu 3 (Madde 3): Tek DoH IP'si (ips[0]) ölü/kayıplı olduğunda yedek IP'lerin denenmesi
+# ===========================================================================
+def test_doh_tries_secondary_ip_when_first_ip_is_dead(monkeypatch):
+    """DoH birden fazla A kaydı döndürdüğünde (örn. discord.com 5 IP, wattpad.com 4 IP),
+    ilk IP zaman aşımına düşer veya reddedilirse ikinci IP denenip bağlantı hızla kurulmalı."""
+    hello = mock_client_hello("multi-ip.example")
+
+    def healthy_tls(c):
+        got = b""
+        while len(got) < len(hello):
+            d = c.recv(65536)
+            if not d:
+                return
+            got += d
+        c.sendall(b"\x16\x03\x03\x00\x02OK")
+        time.sleep(0.2)
+
+    srv = TCPServer(healthy_tls)
+    proxy = NativeSNIFragmenterProxy(host="127.0.0.1", port=0, set_system_proxy=False)
+    proxy.CONNECT_TIMEOUT = 1.2
+    proxy.store.record_strategy("multi-ip.example", STRATEGY_MICRO_2B)
+    proxy.doh.resolve_a = lambda host, use_cache=True: ["198.51.100.1", "127.0.0.1"]
+
+    real_open = asyncio.open_connection
+
+    async def routed_open(host, port, **kw):
+        if host == "198.51.100.1":
+            await asyncio.sleep(5.0)  # ilk IP kara delik / ölü
+        return await real_open(host, srv.port, **kw)
+
+    monkeypatch.setattr(nf.asyncio, "open_connection", routed_open)
+
+    async def run():
+        t0 = time.perf_counter()
+        res = await proxy._establish_smart_https("multi-ip.example", srv.port, hello)
+        dt = time.perf_counter() - t0
+        if res is not None:
+            res[1].close()
+        return res, dt
+
+    try:
+        res, dt = asyncio.run(run())
+    finally:
+        srv.close()
+
+    assert res is not None and res[2].startswith(b"\x16\x03"), "İkinci DoH IP'si hiç denenmedi"
+    assert dt < 1.2, f"Yedek IP çok geç devreye girdi: {dt:.2f}s"
+
+
