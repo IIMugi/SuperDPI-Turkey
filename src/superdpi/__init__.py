@@ -30,20 +30,26 @@ _AUTO_BLOCKED_FALLBACK = (
     "roblox.com\nrbxcdn.com\nwattpad.com\npastebin.com\nimgur.com\nnewgrounds.com\n"
 )
 
-CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-ENGINES_DIR.mkdir(parents=True, exist_ok=True)
+for _d in (CONFIG_DIR, ENGINES_DIR):
+    try:
+        _d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
 
 
 def ensure_auto_blocked_file(target: Path | None = None) -> Path:
     """Kullanıcıya özel engelli site listesi yoksa varsayılan tohum listesinden oluşturur."""
     path = target or AUTO_BLOCKED_FILE
     if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            seed = AUTO_BLOCKED_DEFAULT_FILE.read_text(encoding="utf-8")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                seed = AUTO_BLOCKED_DEFAULT_FILE.read_text(encoding="utf-8")
+            except OSError:
+                seed = _AUTO_BLOCKED_FALLBACK
+            path.write_text(seed, encoding="utf-8")
         except OSError:
-            seed = _AUTO_BLOCKED_FALLBACK
-        path.write_text(seed, encoding="utf-8")
+            pass
     return path
 
 

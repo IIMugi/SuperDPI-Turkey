@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List
 
@@ -52,11 +53,16 @@ class AppSettings:
         return merged
 
     def save(self) -> None:
-        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(
-            json.dumps(asdict(self), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        try:
+            CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
+            tmp.write_text(
+                json.dumps(asdict(self), indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp, CONFIG_FILE)
+        except OSError:
+            pass
 
     @classmethod
     def load(cls) -> "AppSettings":
@@ -66,7 +72,14 @@ class AppSettings:
             return s
         try:
             raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            allowed = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
-            return cls(**allowed)
+            if not isinstance(raw, dict):
+                return cls()
+            allowed = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__ and v is not None}
+            s = cls(**allowed)
+            if not isinstance(s.custom_domains, list):
+                s.custom_domains = []
+            if not isinstance(s.profile_scores, dict):
+                s.profile_scores = {}
+            return s
         except Exception:
             return cls()

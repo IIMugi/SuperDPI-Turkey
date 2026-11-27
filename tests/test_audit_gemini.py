@@ -986,6 +986,30 @@ def test_cancelled_scan_does_not_activate_profile(monkeypatch):
     assert started_with_sys_proxy == [], f"İptal edilen tarama sistem proxy'sini açtı: {started_with_sys_proxy}"
 
 
+def test_settings_load_and_save_survive_readonly_dir_and_null_fields(tmp_path, monkeypatch):
+    """Uygulama Program Files altında standart kullanıcıyla açıldığında (config/ yazma izni yokken)
+    AppSettings.load() ve save() PermissionError ile çökmemeli; bozuk null alanlar da list/dict olmalı."""
+    cfg = tmp_path / "settings.json"
+    monkeypatch.setattr(st, "CONFIG_FILE", cfg)
+
+    orig_write = Path.write_text
+
+    def deny_write(self, *a, **k):
+        raise PermissionError("Access is denied (Program Files)")
+
+    monkeypatch.setattr(Path, "write_text", deny_write)
+    loaded = st.AppSettings.load()
+    loaded.save()
+    assert loaded.active_profile_id == "smart_autopilot_proxy"
+
+    monkeypatch.setattr(Path, "write_text", orig_write)
+    cfg.write_text('{"custom_domains": null, "profile_scores": null}', encoding="utf-8")
+    loaded2 = st.AppSettings.load()
+    assert isinstance(loaded2.all_test_domains, list) and len(loaded2.all_test_domains) >= 5
+    assert isinstance(loaded2.profile_scores, dict)
+
+
+
 
 
 
