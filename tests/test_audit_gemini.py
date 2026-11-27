@@ -209,3 +209,74 @@ def test_doh_tries_secondary_ip_when_first_ip_is_dead(monkeypatch):
     assert dt < 1.2, f"Yedek IP çok geç devreye girdi: {dt:.2f}s"
 
 
+# ===========================================================================
+# Bulgu 4 (Madde 5): En kötü durum bekleme zincirinde gereksiz tekrarların kesilmesi
+# ===========================================================================
+def test_dead_ip_chain_skips_redundant_split_fast_connect_timeout():
+    """DoH hedefi daha TCP kurulumunda (SYN kara delik) zaman aşımına düştüğünde,
+    SNI bölme yöntemi fark yaratamayacağı için aynı erişilemez IP'ye bir de SPLIT_FAST
+    TCP zaman aşımı eklenmemeli; ayrıca bilinen DIRECT az önce düştüyse ikinci kez DIRECT beklenmemeli."""
+    hello = mock_client_hello("dead-chain.example")
+    proxy = NativeSNIFragmenterProxy(host="127.0.0.1", port=0, set_system_proxy=False)
+    proxy.CONNECT_TIMEOUT = 0.8
+    proxy.store.record_strategy("dead-chain.example", STRATEGY_MICRO_2B)
+
+    attempts = []
+
+    async def fake_doh(h):
+        return "198.51.100.9"
+
+    async def blackhole_open(host, port, timeout):
+        attempts.append(host)
+        await asyncio.sleep(timeout)
+        raise TimeoutError("TCP SYN blackhole")
+
+    proxy._resolve_doh = fake_doh
+    proxy._open_upstream = blackhole_open
+
+    t0 = time.perf_counter()
+    res = asyncio.run(proxy._establish_smart_https("dead-chain.example", 443, hello))
+    dt = time.perf_counter() - t0
+    assert res is None
+    # Eski kodda: known MICRO_2B (0.8s) + DIRECT/MICRO yarışı (0.65+0.8=1.45s) + SPLIT_FAST (0.8s) = ~3.05s (4 bağlantı)
+    # SPLIT_FAST TCP kurulum tekrarını atlayınca <= 2.45s ve en fazla 3 bağlantı denemesi olmalı
+    assert len(attempts) <= 3, f"Erişilemez IP için gereksiz SPLIT_FAST TCP denemesi yapıldı: {attempts}"
+    assert dt < 2.55, f"Ölü hedef zinciri gereksiz uzadı: {dt:.2f}s"
+
+
+def test_known_direct_failure_skips_second_direct_wait():
+    """Önceden DIRECT öğrenilmiş bir site sonradan engellendiğinde, _establish_smart_https içinde
+    DIRECT zaten düştükten sonra _discover içinde bir 0.65s daha DIRECT beklenmemeli."""
+    hello = mock_client_hello("newly-blocked.example")
+    proxy = NativeSNIFragmenterProxy(host="127.0.0.1", port=0, set_system_proxy=False)
+    proxy.store.record_strategy("newly-blocked.example", STRATEGY_DIRECT)
+
+    class DummyWriter:
+        def close(self):
+            pass
+
+    direct_calls = 0
+
+    async def fake_doh(h):
+        return "203.0.113.5"
+
+    async def fake_try(addr, port, hello, strategy, timeout):
+        nonlocal direct_calls
+        if strategy == STRATEGY_DIRECT:
+            direct_calls += 1
+            await asyncio.sleep(0.05)  # ilk DIRECT denemesi düştü; ikincisi çağrılırsa veya yavaşsa zaman kaybettirir
+            return None
+        if strategy == STRATEGY_MICRO_2B:
+            return (None, DummyWriter(), b"\x16\x03\x03\x00\x02OK")
+        return None
+
+    proxy._resolve_doh = fake_doh
+    proxy._try_upstream_tls = fake_try
+
+    res = asyncio.run(proxy._establish_smart_https("newly-blocked.example", 443, hello))
+    assert res is not None and res[2].startswith(b"\x16\x03")
+    assert direct_calls == 1, f"Başarısız DIRECT keşifte tekrar denendi ({direct_calls} kez)"
+    assert proxy.store.get_strategy("newly-blocked.example") == STRATEGY_MICRO_2B
+
+
+

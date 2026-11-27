@@ -923,37 +923,66 @@ class NativeSNIFragmenterProxy:
                 except Exception:
                     pass
 
-    async def _try_upstream_tls(
+    _TCP_CONNECT_FAIL_REASONS = ("connect_timeout", "dns_error", "connect_refused", "connect_error")
+
+    async def _attempt_upstream_tls(
         self,
-        connect_addr: str,
+        connect_addr: "str | Tuple[str, ...] | list[str]",
         target_port: int,
         client_hello: bytes,
         strategy: str,
         timeout: float,
-    ) -> Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]]:
-        """Belirtilen stratejiyle hedefe bağlanıp gerçek bir TLS ServerHello (0x16 0x03) gelip gelmediğini sınar."""
+    ) -> Tuple[Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]], str]:
+        """Belirtilen stratejiyle hedefe bağlanıp gerçek bir TLS ServerHello (0x16 0x03) gelip gelmediğini sınar;
+        (bağlantı_üçlüsü, durum_nedeni) döndürür."""
+        if "_try_upstream_tls" in self.__dict__:
+            res = await self._try_upstream_tls(connect_addr, target_port, client_hello, strategy, timeout)
+            return res, ("ok" if res is not None else "failed")
+
         remote_writer: Optional[asyncio.StreamWriter] = None
         ok = False
         try:
             # Kurulum süresi strateji sınamasından ayrı: `timeout` yalnızca ServerHello beklemesidir.
-            remote_reader, remote_writer = await self._open_upstream(
-                connect_addr, target_port, timeout=self.CONNECT_TIMEOUT
-            )
+            try:
+                remote_reader, remote_writer = await self._open_upstream(
+                    connect_addr, target_port, timeout=self.CONNECT_TIMEOUT
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                return None, "connect_timeout"
+            except socket.gaierror:
+                return None, "dns_error"
+            except ConnectionRefusedError:
+                return None, "connect_refused"
+            except ConnectionResetError:
+                return None, "connect_rst"
+            except Exception:
+                return None, "connect_error"
+
             sock = remote_writer.get_extra_info("socket")
             if sock is None:
-                return None
+                return None, "connect_error"
 
-            await self._send_with_strategy(sock, remote_writer, client_hello, strategy)
-            first_resp = await asyncio.wait_for(remote_reader.read(16384), timeout=timeout)
+            try:
+                await self._send_with_strategy(sock, remote_writer, client_hello, strategy)
+                first_resp = await asyncio.wait_for(remote_reader.read(16384), timeout=timeout)
+            except (asyncio.TimeoutError, TimeoutError):
+                return None, "server_hello_timeout"
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                return None, "rst"
+            except Exception:
+                return None, "rst"
 
+            if not first_resp:
+                return None, "eof"
             # Gerçek bir TLS Handshake yanıtı (0x16 0x03 ...) gelmeli!
-            # Eğer TLS Alert (0x15 = ERR_SSL_PROTOCOL_ERROR) veya HTTP engel sayfası ('HTTP/') geldiyse başarısız say!
             if len(first_resp) >= 5 and first_resp[0] == 0x16 and first_resp[1] == 0x03:
                 ok = True
-                return (remote_reader, remote_writer, first_resp)
-            return None
-        except Exception:
-            return None
+                return (remote_reader, remote_writer, first_resp), "ok"
+            if first_resp[0] == 0x15:
+                return None, "tls_alert"
+            if first_resp.startswith(b"HTTP/") or b"<html" in first_resp[:256].lower():
+                return None, "fake_http"
+            return None, "invalid_tls"
         finally:
             # İptal (yarışı kaybetme, stop) dahil her başarısız çıkışta üst bağlantıyı kapat
             if not ok and remote_writer is not None:
@@ -961,6 +990,20 @@ class NativeSNIFragmenterProxy:
                     remote_writer.close()
                 except Exception:
                     pass
+
+    async def _try_upstream_tls(
+        self,
+        connect_addr: "str | Tuple[str, ...] | list[str]",
+        target_port: int,
+        client_hello: bytes,
+        strategy: str,
+        timeout: float,
+    ) -> Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]]:
+        """Belirtilen stratejiyle hedefe bağlanıp gerçek bir TLS ServerHello (0x16 0x03) gelip gelmediğini sınar."""
+        res, _reason = await self._attempt_upstream_tls(
+            connect_addr, target_port, client_hello, strategy, timeout
+        )
+        return res
 
     async def _read_initial_client_payload(self, client_reader: asyncio.StreamReader) -> bytes:
         """Tarayıcıdan gelen ilk TLS ClientHello kaydının tamamını (büyük PQ key_share dahil) okur."""
@@ -986,9 +1029,11 @@ class NativeSNIFragmenterProxy:
             return await self._try_upstream_tls(addrs, target_port, client_hello, STRATEGY_MICRO_2B, timeout=4.5)
 
         known = self.store.get_strategy(target_host)
+        skip_direct = False
+        skip_doh_tcp = False
         if known is not None:
             addr = target_host if known == STRATEGY_DIRECT else await self._resolve_doh_addrs(target_host)
-            res = await self._try_upstream_tls(
+            res, known_reason = await self._attempt_upstream_tls(
                 addr,
                 target_port,
                 client_hello,
@@ -997,7 +1042,10 @@ class NativeSNIFragmenterProxy:
             )
             if res is not None:
                 return res
-            # Eğer önceden DIRECT sanılan bir site sonradan BTK tarafından engellendiyse aşağı düşüp yeniden keşfetsin!
+            # Önceden DIRECT sanılan bir site sonradan engellendiyse aynı DIRECT'i ikinci kez beklemeden keşfet;
+            # DoH IP'sine TCP kurulumu hiç yapılamadıysa aynı ölü IP'ye tekrar TCP zaman aşımı ekleme.
+            skip_direct = known == STRATEGY_DIRECT
+            skip_doh_tcp = known != STRATEGY_DIRECT and known_reason in self._TCP_CONNECT_FAIL_REASONS
 
         host_key = target_host.strip().lower().rstrip(".")
         base = get_base_domain(host_key)
@@ -1019,7 +1067,9 @@ class NativeSNIFragmenterProxy:
         self._discoveries[host_key] = fut
         strategy: Optional[str] = None
         try:
-            res, strategy = await self._discover(target_host, target_port, client_hello, base)
+            res, strategy = await self._discover(
+                target_host, target_port, client_hello, base, skip_direct=skip_direct, skip_doh_tcp=skip_doh_tcp
+            )
             if strategy is None:
                 if len(self._failed_until) > 2048:
                     self._failed_until = {k: v for k, v in self._failed_until.items() if v > now}
@@ -1032,17 +1082,28 @@ class NativeSNIFragmenterProxy:
                 fut.set_result(strategy)
 
     async def _discover(
-        self, target_host: str, target_port: int, client_hello: bytes, base: str
+        self,
+        target_host: str,
+        target_port: int,
+        client_hello: bytes,
+        base: str,
+        skip_direct: bool = False,
+        skip_doh_tcp: bool = False,
     ) -> Tuple[Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]], Optional[str]]:
         """Bilinmeyen siteyi canlı keşfeder: (bağlantı, kaydedilen strateji) döner."""
         t0 = time.perf_counter()
-        # DoH çözümlemesini arka planda paralel başlat (DIRECT takılırsa 0ms bekleme kazandırır!)
-        doh_task = asyncio.ensure_future(self._resolve_doh_addrs(target_host))
+        doh_task: Optional["asyncio.Future"] = (
+            None if skip_doh_tcp else asyncio.ensure_future(self._resolve_doh_addrs(target_host))
+        )
+        micro_reason = [""]
 
         async def _micro() -> Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]]:
-            return await self._try_upstream_tls(
+            assert doh_task is not None
+            r, reason = await self._attempt_upstream_tls(
                 await doh_task, target_port, client_hello, STRATEGY_MICRO_2B, timeout=3.8
             )
+            micro_reason[0] = reason
+            return r
 
         winner: list = []
 
@@ -1053,57 +1114,72 @@ class NativeSNIFragmenterProxy:
             self._log(f"[Oto-Pilot] {base} -> {label}, {ms} ms)")
             return res, strategy
 
-        # 1) Önce NORMAL İNTERNET (DIRECT). Engel varsa (RST, sahte sertifika, engel sayfası) genelde anında düşer.
-        #    Sadece YAVAŞSA iptal edilmez: 0,65 sn sonra DPI aşma onunla PARALEL yarışır, ilk gerçek ServerHello
-        #    kazanır. Böylece yavaş ama açık bir site "engelli" diye öğrenilmez.
-        direct_task = asyncio.ensure_future(
-            self._try_upstream_tls(target_host, target_port, client_hello, STRATEGY_DIRECT, timeout=3.5)
-        )
+        direct_task: Optional["asyncio.Future"] = None
         micro_task: Optional["asyncio.Future"] = None
         settle_later = False
         try:
-            done, _ = await asyncio.wait({direct_task}, timeout=self.DIRECT_FAST_CHECK)
-            if direct_task in done:
-                res = direct_task.result()
+            if skip_doh_tcp:
+                # DoH IP'sine TCP hiç kurulamadıysa yalnızca sistem DNS üzerinden DIRECT şansını dene
+                res = await self._try_upstream_tls(
+                    target_host, target_port, client_hello, STRATEGY_DIRECT, timeout=3.5
+                )
                 if res is not None:
-                    doh_task.cancel()
                     return _win(res, STRATEGY_DIRECT, "Açık (Normal İnternet — Dokunulmadı", t0)
-                # DIRECT kesin başarısız: 2-Bayt Mikro-Parçalama
+                return None, None
+
+            if skip_direct:
+                # DIRECT az önce zaten düştü: 0,65 sn beklemeden doğrudan DPI aşma yöntemlerini dene
                 t2 = time.perf_counter()
                 res = await _micro()
                 if res is not None:
                     return _win(res, STRATEGY_MICRO_2B, "ENGEL AŞILDI! (2-Bayt Mikro-Parçalama", t2)
             else:
-                t2 = time.perf_counter()
-                micro_task = asyncio.ensure_future(_micro())
-                pending = {direct_task, micro_task}
-                while pending:
-                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                    # Aynı anda bittiyse DIRECT öncelikli (siteye hiç dokunmamak daha iyi)
-                    for task, strategy, label, t in (
-                        (direct_task, STRATEGY_DIRECT, "Açık (Normal İnternet, yavaş — Dokunulmadı", t0),
-                        (micro_task, STRATEGY_MICRO_2B, "ENGEL AŞILDI! (2-Bayt Mikro-Parçalama", t2),
-                    ):
-                        if task in done and task.result() is not None:
-                            if task is micro_task and not direct_task.done():
-                                # DPI aşma önce açtı ama DIRECT hâlâ sürüyor (örn. soğuk sistem DNS'i). Kullanıcı
-                                # beklemesin; karar DIRECT bitince verilir — açılırsa site DIRECT öğrenilir.
-                                winner.append(task.result())
-                                settle_later = True
-                                self.store.record_strategy(target_host, STRATEGY_MICRO_2B, provisional=True)
-                                bg = asyncio.ensure_future(self._settle_slow_direct(direct_task, target_host, base))
-                                self._background.add(bg)  # zayıf referanslı görev yarıda toplanmasın
-                                bg.add_done_callback(self._background.discard)
-                                return task.result(), STRATEGY_MICRO_2B
-                            return _win(task.result(), strategy, label, t)
+                # 1) Önce NORMAL İNTERNET (DIRECT). Sadece yavaşsa 0,65 sn sonra DPI aşma paralel yarışır.
+                direct_task = asyncio.ensure_future(
+                    self._try_upstream_tls(target_host, target_port, client_hello, STRATEGY_DIRECT, timeout=3.5)
+                )
+                done, _ = await asyncio.wait({direct_task}, timeout=self.DIRECT_FAST_CHECK)
+                if direct_task in done:
+                    res = direct_task.result()
+                    if res is not None:
+                        if doh_task is not None:
+                            doh_task.cancel()
+                        return _win(res, STRATEGY_DIRECT, "Açık (Normal İnternet — Dokunulmadı", t0)
+                    # DIRECT kesin başarısız: 2-Bayt Mikro-Parçalama
+                    t2 = time.perf_counter()
+                    res = await _micro()
+                    if res is not None:
+                        return _win(res, STRATEGY_MICRO_2B, "ENGEL AŞILDI! (2-Bayt Mikro-Parçalama", t2)
+                else:
+                    t2 = time.perf_counter()
+                    micro_task = asyncio.ensure_future(_micro())
+                    pending = {direct_task, micro_task}
+                    while pending:
+                        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                        # Aynı anda bittiyse DIRECT öncelikli (siteye hiç dokunmamak daha iyi)
+                        for task, strategy, label, t in (
+                            (direct_task, STRATEGY_DIRECT, "Açık (Normal İnternet, yavaş — Dokunulmadı", t0),
+                            (micro_task, STRATEGY_MICRO_2B, "ENGEL AŞILDI! (2-Bayt Mikro-Parçalama", t2),
+                        ):
+                            if task in done and task.result() is not None:
+                                if task is micro_task and not direct_task.done():
+                                    winner.append(task.result())
+                                    settle_later = True
+                                    self.store.record_strategy(target_host, STRATEGY_MICRO_2B, provisional=True)
+                                    bg = asyncio.ensure_future(self._settle_slow_direct(direct_task, target_host, base))
+                                    self._background.add(bg)
+                                    bg.add_done_callback(self._background.discard)
+                                    return task.result(), STRATEGY_MICRO_2B
+                                return _win(task.result(), strategy, label, t)
 
-            # 3) Yedek: Hızlı 3-Parça SNI Bölme
-            t1 = time.perf_counter()
-            res = await self._try_upstream_tls(
-                await doh_task, target_port, client_hello, STRATEGY_SPLIT_FAST, timeout=1.8
-            )
-            if res is not None:
-                return _win(res, STRATEGY_SPLIT_FAST, "ENGEL AŞILDI! (Hızlı SNI Bölme", t1)
+            # 3) Yedek: Hızlı 3-Parça SNI Bölme (yalnızca DoH hedefine TCP kurulabildiyse anlamlıdır)
+            if micro_reason[0] not in self._TCP_CONNECT_FAIL_REASONS and doh_task is not None:
+                t1 = time.perf_counter()
+                res = await self._try_upstream_tls(
+                    await doh_task, target_port, client_hello, STRATEGY_SPLIT_FAST, timeout=1.8
+                )
+                if res is not None:
+                    return _win(res, STRATEGY_SPLIT_FAST, "ENGEL AŞILDI! (Hızlı SNI Bölme", t1)
             return None, None
         finally:
             for task in (direct_task, micro_task):
@@ -1115,7 +1191,7 @@ class NativeSNIFragmenterProxy:
                     loser = task.result()
                     if loser is not None and loser not in winner:
                         loser[1].close()  # yarışı kaybeden ama açılmış bağlantı
-            if not doh_task.done():
+            if doh_task is not None and not doh_task.done():
                 doh_task.cancel()
 
     async def _settle_slow_direct(self, direct_task: "asyncio.Future", target_host: str, base: str) -> None:

@@ -162,10 +162,11 @@ class StrategyScanner:
             for d in domains:
                 ip_map[d] = None
 
+        probe_timeout = 6.5 if proxy_url else 3.2
         results_by_domain: Dict[str, SiteProbeResult] = {}
         with ThreadPoolExecutor(max_workers=min(6, max(1, len(domains)))) as pool:
             futs = {
-                pool.submit(probe_https_sni, d, ip_map.get(d), proxy_url, 3.2): d
+                pool.submit(probe_https_sni, d, ip_map.get(d), proxy_url, probe_timeout): d
                 for d in domains
             }
             for fut in as_completed(futs):
