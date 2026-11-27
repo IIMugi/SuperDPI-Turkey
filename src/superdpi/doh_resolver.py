@@ -687,7 +687,6 @@ class SystemDNSManager:
             if not adapters:
                 return False, "Aktif fiziksel ağ bağdaştırıcısı bulunamadı."
 
-            had_forwarder = bool(cls._local_forwarder and cls._local_forwarder.is_running)
             if cls._local_forwarder is None:
                 cls._local_forwarder = LocalDoHForwarder(DoHResolver(timeout=3.0), bind_ipv6=True)
             ok_fwd, msg_fwd = cls._local_forwarder.start()
@@ -738,14 +737,14 @@ class SystemDNSManager:
                 names = ", ".join(str(a["Name"]) for a in adapters)
                 return True, f"Superonline Korumalı Yerel DoH Kalkanı (127.0.0.1 -> Parçalı Cloudflare DoH) aktif ({names})."
 
-            # Kısmi hata geri alımı: bu çağrının açtığı kaynakları temizle
-            if not had_forwarder and cls._local_forwarder is not None:
-                cls._local_forwarder.stop()
-                cls._local_forwarder = None
-            if not had_backup:
-                cls._schtasks(["/Delete", "/TN", DNS_RECOVERY_TASK_NAME, "/F"])
-                DNS_BACKUP_FILE.unlink(missing_ok=True)
-            return False, f"DNS ayarlanamadı: {out}"
+            # Kısmi hata: betik yarıda kaldıysa bazı bağdaştırıcılar zaten 127.0.0.1'e yönlenmiş olabilir. Yedekten
+            # geri dön; restore_default_dns forwarder'ı, yedeği ve kurtarma görevini YALNIZCA başarıda kaldırır.
+            # Geri dönüş de düşerse hepsi kalır: forwarder o bağdaştırıcıları DNS'siz bırakmaz, yedek/görev de
+            # çıkışta ya da açılışta geri dönüşü tamamlar.
+            restored, _msg = cls.restore_default_dns()
+            if not restored:
+                return False, f"DNS ayarlanamadı ve geri alınamadı (yedek korunuyor): {out}"
+            return False, f"DNS ayarlanamadı (değişiklikler geri alındı): {out}"
 
     @classmethod
     def restore_default_dns(cls) -> Tuple[bool, str]:

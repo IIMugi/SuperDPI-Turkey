@@ -745,10 +745,8 @@ def test_run_ps_decodes_turkish_adapter_names_under_create_no_window():
     assert json.loads(out)["Name"] == "Yerel Ağ Bağlantısı"
 
 
-def test_apply_doh_rolls_back_forwarder_and_backup_on_ps_failure(monkeypatch):
-    """Set-DnsClientServerAddress başarısız olduğunda başlatılan yerel forwarder,
-    yeni oluşturulan yedek dosyası ve kurtarma görevi açık/artık kalmamalı."""
-    schtasks_calls = []
+def _dns_apply_fixture(monkeypatch, restore_ok: bool):
+    schtasks_calls, scripts = [], []
     adapters = [
         {
             "Name": "Wi-Fi",
@@ -757,12 +755,24 @@ def test_apply_doh_rolls_back_forwarder_and_backup_on_ps_failure(monkeypatch):
             "ServerAddresses": ["192.168.1.1"],
             "StaticV4": "",
             "StaticV6": "",
-        }
+        },
+        {
+            "Name": "Ethernet",
+            "InterfaceIndex": 7,
+            "InterfaceGuid": "{66666666-7777-8888-9999-000000000000}",
+            "ServerAddresses": ["192.168.1.1"],
+            "StaticV4": "",
+            "StaticV6": "",
+        },
     ]
 
     def fake_ps(script, timeout=60.0):
+        scripts.append(script)
         if "ConvertTo-Json" in script:
             return 0, json.dumps(adapters)
+        if "RESTORED" in script:
+            return (0, "RESTORED") if restore_ok else (1, "CIM PermissionDenied")
+        # Kalkan betiği: ilk bağdaştırıcı değişti, ikincisinde hata (kısmi uygulama)
         return 1, "CIM PermissionDenied"
 
     class FakeFwd:
@@ -782,12 +792,30 @@ def test_apply_doh_rolls_back_forwarder_and_backup_on_ps_failure(monkeypatch):
     monkeypatch.setattr(dr.SystemDNSManager, "_schtasks", staticmethod(lambda a: schtasks_calls.append(a) or 0))
     monkeypatch.setattr(dr, "LocalDoHForwarder", FakeFwd)
     monkeypatch.setattr(dr.SystemDNSManager, "_local_forwarder", None)
+    return schtasks_calls, scripts
 
+
+def test_apply_doh_failure_restores_adapters_then_cleans_up(monkeypatch):
+    """Kalkan betiği yarıda düşerse (bazı bağdaştırıcılar değişmiş olabilir) önce yedekten geri dönülmeli;
+    yerel forwarder, yedek dosyası ve kurtarma görevi ancak geri dönüş başarılıysa kaldırılmalı."""
+    schtasks_calls, scripts = _dns_apply_fixture(monkeypatch, restore_ok=True)
     ok, _msg = dr.SystemDNSManager.apply_cloudflare_doh()
     assert not ok
+    assert any("RESTORED" in sc for sc in scripts), "kısmi hatadan sonra bağdaştırıcılar geri döndürülmedi"
     assert dr.SystemDNSManager._local_forwarder is None or not dr.SystemDNSManager._local_forwarder.is_running
     assert not dr.DNS_BACKUP_FILE.exists()
     assert ["/Delete", "/TN", dr.DNS_RECOVERY_TASK_NAME, "/F"] in schtasks_calls
+
+
+def test_apply_doh_failure_keeps_backup_when_restore_also_fails(monkeypatch):
+    """Geri dönüş de başarısızsa yedek ve kurtarma görevi SİLİNMEMELİ (yoksa değişmiş bağdaştırıcının asıl DNS'i
+    kaybolur) ve forwarder çalışmaya devam etmeli (127.0.0.1'e yönlenmiş bağdaştırıcı DNS'siz kalmasın)."""
+    schtasks_calls, _scripts = _dns_apply_fixture(monkeypatch, restore_ok=False)
+    ok, _msg = dr.SystemDNSManager.apply_cloudflare_doh()
+    assert not ok
+    assert dr.DNS_BACKUP_FILE.exists(), "geri dönülemeyen durumda DNS yedeği silindi"
+    assert ["/Delete", "/TN", dr.DNS_RECOVERY_TASK_NAME, "/F"] not in schtasks_calls
+    assert dr.SystemDNSManager._local_forwarder is not None and dr.SystemDNSManager._local_forwarder.is_running
 
 
 def test_restore_dns_keeps_backup_and_forwarder_when_not_admin_or_ps_fails(monkeypatch):
@@ -1007,6 +1035,18 @@ def test_settings_load_and_save_survive_readonly_dir_and_null_fields(tmp_path, m
     loaded2 = st.AppSettings.load()
     assert isinstance(loaded2.all_test_domains, list) and len(loaded2.all_test_domains) >= 5
     assert isinstance(loaded2.profile_scores, dict)
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 def test_known_micro_retries_after_transient_connect_timeout(monkeypatch):
