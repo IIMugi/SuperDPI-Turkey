@@ -606,6 +606,132 @@ def test_disable_if_ours_preserves_other_ports_runonce(monkeypatch):
     assert (WindowsSystemProxyHelper.RUNONCE_PATH, WindowsSystemProxyHelper.RUNONCE_VALUE) in reg_store
 
 
+# ===========================================================================
+# Bulgu 8A (Madde 7): PAC bekçisi stop() yarışı ve manuel ProxyEnable=1 korunması
+# ===========================================================================
+@pytest.mark.skipif(nf.os.name != "nt", reason="Windows'a özgü")
+def test_ensure_enabled_does_not_clobber_manual_proxy_enable(monkeypatch):
+    """Kullanıcı veya VPN (örn. Clash/Fiddler) AutoConfigURL'i kaldırıp ProxyEnable=1 açtıysa,
+    10 sn'lik PAC bekçisi ProxyEnable=0 yazarak kullanıcının proxy ayarını ezmemeli."""
+    import winreg
+
+    reg_store = {
+        (WindowsSystemProxyHelper.REG_PATH, "ProxyEnable"): (1, 4),
+        (WindowsSystemProxyHelper.REG_PATH, "ProxyServer"): ("127.0.0.1:7890", 1),
+    }
+
+    class FakeKey:
+        def __init__(self, path):
+            self.path = path
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(winreg, "OpenKey", lambda root, path, res=0, acc=0: FakeKey(path))
+    monkeypatch.setattr(winreg, "CreateKeyEx", lambda root, path, res=0, acc=0: FakeKey(path))
+    monkeypatch.setattr(
+        winreg,
+        "QueryValueEx",
+        lambda k, n: reg_store[(k.path, n)] if (k.path, n) in reg_store else (_ for _ in ()).throw(FileNotFoundError(n)),
+    )
+    monkeypatch.setattr(winreg, "SetValueEx", lambda k, n, r, t, v: reg_store.__setitem__((k.path, n), (v, t)))
+    monkeypatch.setattr(WindowsSystemProxyHelper, "_notify_wininet", classmethod(lambda cls: None))
+    monkeypatch.setattr(WindowsSystemProxyHelper, "_register_shutdown_handler", classmethod(lambda cls, p=8881: None))
+    monkeypatch.setattr(WindowsSystemProxyHelper, "_start_session_end_watcher", classmethod(lambda cls, p=8881: None))
+    monkeypatch.setattr(WindowsSystemProxyHelper, "_desired_port", 8881)
+
+    rewrote = WindowsSystemProxyHelper.ensure_enabled("127.0.0.1", 8881)
+    assert not rewrote
+    assert reg_store[(WindowsSystemProxyHelper.REG_PATH, "ProxyEnable")][0] == 1
+    assert (WindowsSystemProxyHelper.REG_PATH, "AutoConfigURL") not in reg_store
+
+
+@pytest.mark.skipif(nf.os.name != "nt", reason="Windows'a özgü")
+def test_stop_never_leaves_pac_reenabled_by_inflight_watchdog(monkeypatch):
+    """stop() çağrıldığında, arka planda çalışmakta olan _system_proxy_watchdog iş parçacığı
+    az önce silinen AutoConfigURL kaydını kapanıştan sonra geri yazamamalı."""
+    import winreg
+
+    reg_store = {}
+    entered_check = threading.Event()
+    allow_write = threading.Event()
+
+    class FakeKey:
+        def __init__(self, path):
+            self.path = path
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(winreg, "OpenKey", lambda root, path, res=0, acc=0: FakeKey(path))
+    monkeypatch.setattr(winreg, "CreateKeyEx", lambda root, path, res=0, acc=0: FakeKey(path))
+
+    def fake_query(key, name):
+        if (key.path, name) not in reg_store:
+            raise FileNotFoundError(name)
+        return reg_store[(key.path, name)]
+
+    def fake_set(key, name, reserved, rtype, value):
+        reg_store[(key.path, name)] = (value, rtype)
+
+    def fake_delete(key, name):
+        reg_store.pop((key.path, name), None)
+
+    monkeypatch.setattr(winreg, "QueryValueEx", fake_query)
+    monkeypatch.setattr(winreg, "SetValueEx", fake_set)
+    monkeypatch.setattr(winreg, "DeleteValue", fake_delete)
+    monkeypatch.setattr(WindowsSystemProxyHelper, "_notify_wininet", classmethod(lambda cls: None))
+    monkeypatch.setattr(WindowsSystemProxyHelper, "_register_shutdown_handler", classmethod(lambda cls, p=8881: None))
+    monkeypatch.setattr(WindowsSystemProxyHelper, "_start_session_end_watcher", classmethod(lambda cls, p=8881: None))
+
+    orig_ensure = WindowsSystemProxyHelper.ensure_enabled
+
+    finished_ensure = threading.Event()
+
+    def racing_ensure(host="127.0.0.1", port=8881):
+        entered_check.set()
+        allow_write.wait(timeout=1.5)
+        try:
+            return orig_ensure(host, port)
+        finally:
+            finished_ensure.set()
+
+    monkeypatch.setattr(WindowsSystemProxyHelper, "ensure_enabled", staticmethod(racing_ensure))
+
+    proxy = NativeSNIFragmenterProxy(host="127.0.0.1", port=0, set_system_proxy=True)
+    proxy.WATCHDOG_INTERVAL = 0.05
+    # Eski kodda WATCHDOG_INTERVAL sabiti yoksa _system_proxy_watchdog'u hızlı tetiklemek için sleep'i kısaltalım:
+    orig_watchdog = proxy._system_proxy_watchdog
+
+    async def fast_watchdog():
+        loop = asyncio.get_running_loop()
+        await asyncio.sleep(0.03)
+        await loop.run_in_executor(None, WindowsSystemProxyHelper.ensure_enabled, proxy.host, proxy.port)
+
+    monkeypatch.setattr(proxy, "_system_proxy_watchdog", fast_watchdog)
+    proxy.start()
+    assert entered_check.wait(timeout=1.5)
+
+    # stop() paralel başlasın; disable_if_ours çalıştıktan hemen sonra bekçi devam etsin
+    stop_thread = threading.Thread(target=proxy.stop)
+    stop_thread.start()
+    time.sleep(0.05)
+    allow_write.set()
+    stop_thread.join(timeout=5.0)
+    finished_ensure.wait(timeout=1.5)
+
+    assert (WindowsSystemProxyHelper.REG_PATH, "AutoConfigURL") not in reg_store, (
+        f"stop() sonrasında PAC kaydı geri yazıldı: {reg_store}"
+    )
+
+
+
 
 
 

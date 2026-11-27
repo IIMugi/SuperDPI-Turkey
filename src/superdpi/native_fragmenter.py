@@ -520,6 +520,8 @@ class WindowsSystemProxyHelper:
     _session_watcher: Optional[threading.Thread] = None
     _session_hwnd: Optional[int] = None
     _active_port: int = 8881
+    _desired_port: Optional[int] = None
+    _reg_lock = threading.RLock()
 
     @staticmethod
     def session_window_class() -> str:
@@ -618,50 +620,61 @@ class WindowsSystemProxyHelper:
     def enable(cls, host: str = "127.0.0.1", port: int = 8881) -> bool:
         if os.name != "nt":
             return False
-        try:
-            import winreg
-
-            pac_url = f"http://{host}:{port}/proxy.pac"
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, cls.REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
-                # Kritik: Sert ProxyEnable=0 tutulur, esnek PAC AutoConfigURL kullanılır!
-                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
-                winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, pac_url)
-
-            # Ek emniyet kemeri: Ani kapanma sonrası bir sonraki oturum açılışında bizim PAC kaydımızı temizle
+        with cls._reg_lock:
             try:
-                with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, cls.RUNONCE_PATH, 0, winreg.KEY_SET_VALUE) as rkey:
-                    winreg.SetValueEx(rkey, cls.RUNONCE_VALUE, 0, winreg.REG_SZ, cls.runonce_cleanup_command(port))
-            except Exception:
-                pass
+                import winreg
 
-            cls._register_shutdown_handler(port)
-            cls._start_session_end_watcher(port)
-            cls._notify_wininet()
-            return True
-        except Exception:
-            return False
+                cls._desired_port = int(port)
+                pac_url = f"http://{host}:{port}/proxy.pac"
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, cls.REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                    # Kritik: Sert ProxyEnable=0 tutulur, esnek PAC AutoConfigURL kullanılır!
+                    winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+                    winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, pac_url)
+
+                # Ek emniyet kemeri: Ani kapanma sonrası bir sonraki oturum açılışında bizim PAC kaydımızı temizle
+                try:
+                    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, cls.RUNONCE_PATH, 0, winreg.KEY_SET_VALUE) as rkey:
+                        winreg.SetValueEx(rkey, cls.RUNONCE_VALUE, 0, winreg.REG_SZ, cls.runonce_cleanup_command(port))
+                except Exception:
+                    pass
+
+                cls._register_shutdown_handler(port)
+                cls._start_session_end_watcher(port)
+                cls._notify_wininet()
+                return True
+            except Exception:
+                return False
 
     @classmethod
     def ensure_enabled(cls, host: str = "127.0.0.1", port: int = 8881) -> bool:
         """Proxy çalışırken PAC kaydı SİLİNMİŞSE (örn. oto-başlatma ile RunOnce aynı anda çalıştı) geri yazar.
 
-        Kullanıcı ya da başka bir program farklı bir AutoConfigURL koyduysa ona dokunulmaz. Geri yazdıysa True.
+        Kullanıcı ya da başka bir program farklı bir AutoConfigURL koyduysa veya ProxyEnable=1 açtıysa dokunulmaz.
         """
         if os.name != "nt":
             return False
-        try:
-            import winreg
-
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, cls.REG_PATH, 0, winreg.KEY_READ) as key:
-                try:
-                    current, _ = winreg.QueryValueEx(key, "AutoConfigURL")
-                except FileNotFoundError:
-                    current = ""
-            if str(current).strip():
+        with cls._reg_lock:
+            if cls._desired_port != int(port):
                 return False
-            return cls.enable(host, port)
-        except Exception:
-            return False
+            try:
+                import winreg
+
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, cls.REG_PATH, 0, winreg.KEY_READ) as key:
+                    try:
+                        proxy_en, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                    except FileNotFoundError:
+                        proxy_en = 0
+                    if int(proxy_en or 0) != 0:
+                        return False
+                    try:
+                        current, _ = winreg.QueryValueEx(key, "AutoConfigURL")
+                    except FileNotFoundError:
+                        current = ""
+                if str(current).strip():
+                    return False
+                return cls.enable(host, port)
+            except Exception:
+                return False
 
     @classmethod
     def _start_session_end_watcher(cls, port: int) -> None:
@@ -742,49 +755,52 @@ class WindowsSystemProxyHelper:
     def disable_if_ours(cls, port: int = 8881) -> bool:
         if os.name != "nt":
             return False
-        try:
-            import winreg
-
-            changed = False
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER, cls.REG_PATH, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
-            ) as key:
-                try:
-                    current_server, _ = winreg.QueryValueEx(key, "ProxyServer")
-                except FileNotFoundError:
-                    current_server = ""
-                try:
-                    current_en, _ = winreg.QueryValueEx(key, "ProxyEnable")
-                except FileNotFoundError:
-                    current_en = 0
-                if f":{port}" in str(current_server) and current_en != 0:
-                    winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
-                    changed = True
-
-                try:
-                    auto_url, _ = winreg.QueryValueEx(key, "AutoConfigURL")
-                except FileNotFoundError:
-                    auto_url = ""
-                if f":{port}/proxy.pac" in str(auto_url):
-                    winreg.DeleteValue(key, "AutoConfigURL")
-                    changed = True
-
-            # Temiz kapanışta yalnızca bu porta ait RunOnce temizliğini sil (başka porttaki örneğe dokunma)
+        with cls._reg_lock:
+            if cls._desired_port == int(port):
+                cls._desired_port = None
             try:
-                with winreg.OpenKey(
-                    winreg.HKEY_CURRENT_USER, cls.RUNONCE_PATH, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
-                ) as rkey:
-                    run_cmd, _ = winreg.QueryValueEx(rkey, cls.RUNONCE_VALUE)
-                    if f":{int(port)}/proxy.pac" in str(run_cmd):
-                        winreg.DeleteValue(rkey, cls.RUNONCE_VALUE)
-            except OSError:
-                pass
+                import winreg
 
-            if changed:
-                cls._notify_wininet()
-            return True
-        except Exception:
-            return False
+                changed = False
+                with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER, cls.REG_PATH, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
+                ) as key:
+                    try:
+                        current_server, _ = winreg.QueryValueEx(key, "ProxyServer")
+                    except FileNotFoundError:
+                        current_server = ""
+                    try:
+                        current_en, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                    except FileNotFoundError:
+                        current_en = 0
+                    if f":{port}" in str(current_server) and current_en != 0:
+                        winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+                        changed = True
+
+                    try:
+                        auto_url, _ = winreg.QueryValueEx(key, "AutoConfigURL")
+                    except FileNotFoundError:
+                        auto_url = ""
+                    if f":{port}/proxy.pac" in str(auto_url):
+                        winreg.DeleteValue(key, "AutoConfigURL")
+                        changed = True
+
+                # Temiz kapanışta yalnızca bu porta ait RunOnce temizliğini sil (başka porttaki örneğe dokunma)
+                try:
+                    with winreg.OpenKey(
+                        winreg.HKEY_CURRENT_USER, cls.RUNONCE_PATH, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
+                    ) as rkey:
+                        run_cmd, _ = winreg.QueryValueEx(rkey, cls.RUNONCE_VALUE)
+                        if f":{int(port)}/proxy.pac" in str(run_cmd):
+                            winreg.DeleteValue(rkey, cls.RUNONCE_VALUE)
+                except OSError:
+                    pass
+
+                if changed:
+                    cls._notify_wininet()
+                return True
+            except Exception:
+                return False
 
 
 class NativeSNIFragmenterProxy:
@@ -850,7 +866,8 @@ class NativeSNIFragmenterProxy:
             asyncio.set_event_loop(loop)
             # getaddrinfo (open_connection) bu havuzda çalışır. Windows'ta çözülemeyen bir ad ~5 sn sürebilir;
             # varsayılan küçük havuz (CPU+4) birkaç yavaş adla dolup bilinen DIRECT siteleri de bekletmesin.
-            loop.set_default_executor(ThreadPoolExecutor(max_workers=64, thread_name_prefix="SuperDPI-Resolve"))
+            resolve_executor = ThreadPoolExecutor(max_workers=64, thread_name_prefix="SuperDPI-Resolve")
+            loop.set_default_executor(resolve_executor)
             self._loop = loop
             try:
                 self._server = loop.run_until_complete(
@@ -872,6 +889,7 @@ class NativeSNIFragmenterProxy:
                     loop.run_until_complete(asyncio.wait_for(self._shutdown(), timeout=2.0))
                 except Exception:
                     pass
+                resolve_executor.shutdown(wait=False, cancel_futures=True)
                 loop.close()
                 self._running = False
 
@@ -909,27 +927,32 @@ class NativeSNIFragmenterProxy:
                 pass
 
     def stop(self) -> None:
+        atexit.unregister(self.stop)
         if self.set_system_proxy:
-            WindowsSystemProxyHelper.disable_if_ours(self.port)
+            with WindowsSystemProxyHelper._reg_lock:
+                if WindowsSystemProxyHelper._desired_port == int(self.port):
+                    WindowsSystemProxyHelper._desired_port = None
         self.store.flush()
         loop = self._loop
-        if not self._running or loop is None:
-            self._running = False
-            return
+        was_running = self._running
         self._running = False
-        try:
-            asyncio.run_coroutine_threadsafe(self._shutdown(), loop).result(timeout=3.0)
-        except Exception:
-            pass
-        try:
-            loop.call_soon_threadsafe(loop.stop)
-        except Exception:
-            pass
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=3.0)
+        if was_running and loop is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(self._shutdown(), loop).result(timeout=3.0)
+            except Exception:
+                pass
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+            if self._thread and self._thread.is_alive():
+                self._thread.join(timeout=3.0)
         if self._doh_executor is not None:
             self._doh_executor.shutdown(wait=False, cancel_futures=True)
             self._doh_executor = None
+        # PAC temizliği döngü ve bekçi durdurulduktan SONRA da yapılır ki uçuştaki bekçi kaydı geri bırakamasın
+        if self.set_system_proxy:
+            WindowsSystemProxyHelper.disable_if_ours(self.port)
 
     def _is_self_endpoint(self, host: str, port: int) -> bool:
         return int(port) == int(self.port) and is_loopback_host(str(host))
