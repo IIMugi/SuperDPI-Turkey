@@ -731,6 +731,119 @@ def test_stop_never_leaves_pac_reenabled_by_inflight_watchdog(monkeypatch):
     )
 
 
+# ===========================================================================
+# Bulgu 8B (Madde 7): DNS kalkanı geri alma, Türkçe CP857 kod çözme ve Port 443 NODATA
+# ===========================================================================
+@pytest.mark.skipif(nf.os.name != "nt", reason="Windows'a özgü")
+def test_run_ps_decodes_turkish_adapter_names_under_create_no_window():
+    """CREATE_NO_WINDOW altında PowerShell Türkçe karakterleri CP857 bastığında
+    _run_ps UnicodeDecodeError ile boş dizge döndürmemeli."""
+    code, out = dr.SystemDNSManager._run_ps(
+        '[PSCustomObject]@{Name="Yerel Ağ Bağlantısı"} | ConvertTo-Json -Compress'
+    )
+    assert code == 0 and out, f"Türkçe PowerShell çıktısı kayboldu: code={code}, out={out!r}"
+    assert json.loads(out)["Name"] == "Yerel Ağ Bağlantısı"
+
+
+def test_apply_doh_rolls_back_forwarder_and_backup_on_ps_failure(monkeypatch):
+    """Set-DnsClientServerAddress başarısız olduğunda başlatılan yerel forwarder,
+    yeni oluşturulan yedek dosyası ve kurtarma görevi açık/artık kalmamalı."""
+    schtasks_calls = []
+    adapters = [
+        {
+            "Name": "Wi-Fi",
+            "InterfaceIndex": 12,
+            "InterfaceGuid": "{11111111-2222-3333-4444-555555555555}",
+            "ServerAddresses": ["192.168.1.1"],
+            "StaticV4": "",
+            "StaticV6": "",
+        }
+    ]
+
+    def fake_ps(script, timeout=60.0):
+        if "ConvertTo-Json" in script:
+            return 0, json.dumps(adapters)
+        return 1, "CIM PermissionDenied"
+
+    class FakeFwd:
+        def __init__(self, *a, **k):
+            self.is_running = False
+            self.ipv6_active = True
+
+        def start(self):
+            self.is_running = True
+            return True, "ok"
+
+        def stop(self):
+            self.is_running = False
+
+    monkeypatch.setattr(dr, "is_admin", lambda: True)
+    monkeypatch.setattr(dr.SystemDNSManager, "_run_ps", staticmethod(fake_ps))
+    monkeypatch.setattr(dr.SystemDNSManager, "_schtasks", staticmethod(lambda a: schtasks_calls.append(a) or 0))
+    monkeypatch.setattr(dr, "LocalDoHForwarder", FakeFwd)
+    monkeypatch.setattr(dr.SystemDNSManager, "_local_forwarder", None)
+
+    ok, _msg = dr.SystemDNSManager.apply_cloudflare_doh()
+    assert not ok
+    assert dr.SystemDNSManager._local_forwarder is None or not dr.SystemDNSManager._local_forwarder.is_running
+    assert not dr.DNS_BACKUP_FILE.exists()
+    assert ["/Delete", "/TN", dr.DNS_RECOVERY_TASK_NAME, "/F"] in schtasks_calls
+
+
+def test_restore_dns_keeps_backup_and_forwarder_when_not_admin_or_ps_fails(monkeypatch):
+    """Yetkisiz çağrıda aktif yerel DNS sunucusu kapatılmamalı (aksi hâlde adaptör 127.0.0.1'de kalıp
+    internet kesilir); PowerShell sıfırlaması hata verirse de yedek dosyası silinmemeli."""
+    class FakeFwd:
+        is_running = True
+        ipv6_active = True
+
+        def stop(self):
+            self.is_running = False
+
+    fwd = FakeFwd()
+    dr.DNS_BACKUP_FILE.write_text(json.dumps([{"InterfaceIndex": 12, "StaticV4": "1.1.1.1"}]), encoding="utf-8")
+    monkeypatch.setattr(dr.SystemDNSManager, "_local_forwarder", fwd)
+    monkeypatch.setattr(dr, "is_admin", lambda: False)
+
+    ok, _ = dr.SystemDNSManager.restore_default_dns()
+    assert not ok
+    assert fwd.is_running, "Yönetici değilken DNS sıfırlanamayacağı hâlde yerel forwarder kapatıldı"
+    assert dr.DNS_BACKUP_FILE.exists()
+
+    # Yöneticiyken ama PowerShell hata döndüğünde yedek korunmalı
+    monkeypatch.setattr(dr, "is_admin", lambda: True)
+    monkeypatch.setattr(dr.SystemDNSManager, "get_active_adapters", classmethod(lambda cls: []))
+    monkeypatch.setattr(dr.SystemDNSManager, "_run_ps", staticmethod(lambda script, timeout=60.0: (1, "PS Failed")))
+    monkeypatch.setattr(dr.SystemDNSManager, "_schtasks", staticmethod(lambda a: 0))
+
+    ok2, _ = dr.SystemDNSManager.restore_default_dns()
+    assert not ok2
+    assert dr.DNS_BACKUP_FILE.exists(), "Başarısız geri yüklemede DNS yedeği silindi"
+
+
+def test_port443_fallback_preserves_nodata_and_nxdomain(monkeypatch):
+    """Port 443 yedek DNS çözücüsü geçerli NODATA (boş answer, örn. AAAA sorgusu) ve NXDOMAIN
+    yanıtlarını None'a çevirip SERVFAIL + İSS DNS sızıntısına yol açmamalı."""
+    import dns.message
+    import dns.rcode
+
+    monkeypatch.setattr(dr, "query_doh_fragmented_tls", lambda *a, **k: (_ for _ in ()).throw(TimeoutError()))
+
+    def fake_udp(q_msg, where, port=443, timeout=1.5):
+        r = dns.message.make_response(q_msg)
+        r.set_rcode(dns.rcode.NOERROR)  # geçerli NODATA (answer boş)
+        return r
+
+    monkeypatch.setattr(dr.dns.query, "udp", fake_udp)
+    doh = dr.DoHResolver(timeout=0.5)
+    q = dns.message.make_query("ipv4-only.example", "AAAA").to_wire()
+    raw = doh.resolve_wire(q)
+    assert raw is not None, "Geçerli NODATA yanıtı düşürüldü"
+    parsed = dns.message.from_wire(raw)
+    assert parsed.rcode() == dns.rcode.NOERROR
+
+
+
 
 
 

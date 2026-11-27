@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+import dns.flags
 import dns.message
 import dns.query
 import dns.rcode
@@ -200,7 +201,7 @@ class DoHResolver:
             for srv in PORT443_DNS_SERVERS:
                 try:
                     r_msg = dns.query.udp(q_msg, srv, port=443, timeout=1.5)
-                    if r_msg.answer:
+                    if r_msg.rcode() in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN) and not (r_msg.flags & dns.flags.TC):
                         return r_msg.to_wire()
                 except Exception:
                     continue
@@ -592,19 +593,25 @@ class SystemDNSManager:
     """Windows aktif ağ bağdaştırıcısını Yerel Şifreli Parçalı-DoH (127.0.0.1) kalkanına bağlar ve sıfırlar."""
 
     _local_forwarder: Optional[LocalDoHForwarder] = None
+    _lock = threading.RLock()
 
     @staticmethod
     def _run_ps(script: str, timeout: float = 60.0) -> Tuple[int, str]:
+        utf8_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + script
         try:
             proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", utf8_script],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.TimeoutExpired:
             return 1, "PowerShell zaman aşımı"
+        except OSError as exc:
+            return 1, f"PowerShell çalıştırılamadı: {exc}"
         out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
         return proc.returncode, out.strip()
 
@@ -672,82 +679,113 @@ class SystemDNSManager:
     @classmethod
     def apply_cloudflare_doh(cls) -> Tuple[bool, str]:
         """Yerel Parçalı-TLS DoH sunucusunu (127.0.0.1:53) başlatıp aktif bağdaştırıcıyı ona yönlendirir."""
-        if not is_admin():
-            return False, "Sistem DNS/DoH kalkanı için Yönetici yetkisi gereklidir."
+        with cls._lock:
+            if not is_admin():
+                return False, "Sistem DNS/DoH kalkanı için Yönetici yetkisi gereklidir."
 
-        adapters = cls.get_active_adapters()
-        if not adapters:
-            return False, "Aktif fiziksel ağ bağdaştırıcısı bulunamadı."
+            adapters = cls.get_active_adapters()
+            if not adapters:
+                return False, "Aktif fiziksel ağ bağdaştırıcısı bulunamadı."
 
-        if cls._local_forwarder is None:
-            cls._local_forwarder = LocalDoHForwarder(DoHResolver(timeout=3.0), bind_ipv6=True)
-        ok_fwd, msg_fwd = cls._local_forwarder.start()
-        if not ok_fwd:
-            return False, msg_fwd
+            had_forwarder = bool(cls._local_forwarder and cls._local_forwarder.is_running)
+            if cls._local_forwarder is None:
+                cls._local_forwarder = LocalDoHForwarder(DoHResolver(timeout=3.0), bind_ipv6=True)
+            ok_fwd, msg_fwd = cls._local_forwarder.start()
+            if not ok_fwd:
+                return False, msg_fwd
 
-        # Yalnızca SuperDPI öncesi durumu sakla: yedek zaten varsa (önceki çökme) üzerine yazma
-        if not DNS_BACKUP_FILE.exists():
-            cls._write_backup(adapters)
+            # Yalnızca SuperDPI öncesi durumu sakla: yedek zaten varsa eski girdileri koru, yeni adaptör varsa ekle
+            had_backup = DNS_BACKUP_FILE.exists()
+            if not had_backup:
+                cls._write_backup(adapters)
+            else:
+                existing = cls._load_backup()
+                seen_idx = {entry.get("InterfaceIndex") for entry in existing}
+                seen_guid = {str(entry.get("InterfaceGuid") or "") for entry in existing if entry.get("InterfaceGuid")}
+                added = False
+                for ad in adapters:
+                    guid = str(ad.get("InterfaceGuid") or "")
+                    if ad.get("InterfaceIndex") not in seen_idx and (not guid or guid not in seen_guid):
+                        cur_addrs = _parse_static_dns(ad.get("ServerAddresses"))
+                        if not any(ip in _LOCAL_DNS for ip in cur_addrs):
+                            existing.append(ad)
+                            added = True
+                if added:
+                    cls._write_backup(existing)
 
-        # Çökme / yeniden başlatma emniyet kemeri (temiz geri yüklemede silinir)
-        cls._schtasks(
-            [
-                "/Create", "/TN", DNS_RECOVERY_TASK_NAME, "/TR", DNS_RECOVERY_COMMAND,
-                "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F",
-            ]
-        )
+            # Çökme / yeniden başlatma emniyet kemeri (temiz geri yüklemede silinir)
+            cls._schtasks(
+                [
+                    "/Create", "/TN", DNS_RECOVERY_TASK_NAME, "/TR", DNS_RECOVERY_COMMAND,
+                    "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F",
+                ]
+            )
 
-        servers = ["'127.0.0.1'", "'8.8.8.8'"]
-        if cls._local_forwarder.ipv6_active:
-            servers.append("'::1'")
-        indices = ",".join(str(int(a["InterfaceIndex"])) for a in adapters)  # type: ignore[arg-type]
-        script = f"""
-        foreach ($idx in @({indices})) {{
-            Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @({','.join(servers)})
-        }}
-        Clear-DnsClientCache
-        Write-Output "OK"
-        """
-        _code, out = cls._run_ps(script)
-        if "OK" in out:
-            names = ", ".join(str(a["Name"]) for a in adapters)
-            return True, f"Superonline Korumalı Yerel DoH Kalkanı (127.0.0.1 -> Parçalı Cloudflare DoH) aktif ({names})."
-        return False, f"DNS ayarlanamadı: {out}"
+            servers = ["'127.0.0.1'", "'8.8.8.8'"]
+            if cls._local_forwarder.ipv6_active:
+                servers.append("'::1'")
+            indices = ",".join(str(int(a["InterfaceIndex"])) for a in adapters)  # type: ignore[arg-type]
+            script = f"""
+            $ErrorActionPreference = 'Stop'
+            foreach ($idx in @({indices})) {{
+                Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @({','.join(servers)})
+            }}
+            Clear-DnsClientCache
+            Write-Output "OK"
+            """
+            code, out = cls._run_ps(script)
+            if code == 0 and "OK" in out:
+                names = ", ".join(str(a["Name"]) for a in adapters)
+                return True, f"Superonline Korumalı Yerel DoH Kalkanı (127.0.0.1 -> Parçalı Cloudflare DoH) aktif ({names})."
+
+            # Kısmi hata geri alımı: bu çağrının açtığı kaynakları temizle
+            if not had_forwarder and cls._local_forwarder is not None:
+                cls._local_forwarder.stop()
+                cls._local_forwarder = None
+            if not had_backup:
+                cls._schtasks(["/Delete", "/TN", DNS_RECOVERY_TASK_NAME, "/F"])
+                DNS_BACKUP_FILE.unlink(missing_ok=True)
+            return False, f"DNS ayarlanamadı: {out}"
 
     @classmethod
     def restore_default_dns(cls) -> Tuple[bool, str]:
         """DNS'i SuperDPI öncesi hâline döndürür (yedekteki statik DNS'ler korunur, diğerleri DHCP)."""
-        if cls._local_forwarder is not None:
-            cls._local_forwarder.stop()
-            cls._local_forwarder = None
+        with cls._lock:
+            if not is_admin():
+                return False, "Sistem DNS sıfırlama için Yönetici yetkisi gereklidir."
 
-        if not is_admin():
-            return False, "Sistem DNS sıfırlama için Yönetici yetkisi gereklidir."
+            backup = cls._load_backup()
+            current = cls.get_active_adapters()
+            script = build_restore_script(backup, current)
+            if "Set-DnsClientServerAddress" not in script:
+                if cls._local_forwarder is not None:
+                    cls._local_forwarder.stop()
+                    cls._local_forwarder = None
+                cls._schtasks(["/Delete", "/TN", DNS_RECOVERY_TASK_NAME, "/F"])
+                DNS_BACKUP_FILE.unlink(missing_ok=True)
+                return True, "DNS ayarları zaten SuperDPI öncesi hâlinde."
 
-        backup = cls._load_backup()
-        current = cls.get_active_adapters()
-        script = build_restore_script(backup, current)
-        if "Set-DnsClientServerAddress" not in script:
-            cls._schtasks(["/Delete", "/TN", DNS_RECOVERY_TASK_NAME, "/F"])
-            DNS_BACKUP_FILE.unlink(missing_ok=True)
-            return True, "DNS ayarları zaten SuperDPI öncesi hâlinde."
-
-        _code, out = cls._run_ps(script)
-        if "RESTORED" in out:
-            cls._schtasks(["/Delete", "/TN", DNS_RECOVERY_TASK_NAME, "/F"])
-            DNS_BACKUP_FILE.unlink(missing_ok=True)
-            return True, "Ağ bağdaştırıcısı DNS ayarları SuperDPI öncesi hâline döndürüldü."
-        return False, f"DNS sıfırlanamadı: {out}"
+            code, out = cls._run_ps(script)
+            if code == 0 and "RESTORED" in out:
+                if cls._local_forwarder is not None:
+                    cls._local_forwarder.stop()
+                    cls._local_forwarder = None
+                cls._schtasks(["/Delete", "/TN", DNS_RECOVERY_TASK_NAME, "/F"])
+                DNS_BACKUP_FILE.unlink(missing_ok=True)
+                return True, "Ağ bağdaştırıcısı DNS ayarları SuperDPI öncesi hâline döndürüldü."
+            return False, f"DNS sıfırlanamadı: {out}"
 
     @classmethod
     def recover_after_crash(cls) -> Optional[str]:
         """Açılışta: önceki oturumdan kalan DNS kalkanını geri alır. Yapacak bir şey yoksa None döner."""
-        if not DNS_BACKUP_FILE.exists() or (cls._local_forwarder and cls._local_forwarder.is_running):
-            return None
-        if not is_admin():
-            return (
-                "Önceki oturumdan DNS kalkanı ayarı kalmış (127.0.0.1). Düzeltmek için uygulamayı Yönetici "
-                "olarak açın veya DNS sekmesindeki 'Varsayılan DNS'e Dön' butonunu kullanın."
-            )
-        _ok, msg = cls.restore_default_dns()
-        return f"Önceki oturumdan kalan DNS ayarı geri alındı: {msg}"
+        with cls._lock:
+            if not DNS_BACKUP_FILE.exists() or (cls._local_forwarder and cls._local_forwarder.is_running):
+                return None
+            if not is_admin():
+                return (
+                    "Önceki oturumdan DNS kalkanı ayarı kalmış (127.0.0.1). Düzeltmek için uygulamayı Yönetici "
+                    "olarak açın veya DNS sekmesindeki 'Varsayılan DNS'e Dön' butonunu kullanın."
+                )
+            ok, msg = cls.restore_default_dns()
+            prefix = "Önceki oturumdan kalan DNS ayarı geri alındı" if ok else "Önceki oturumdan kalan DNS ayarı geri alınamadı"
+            return f"{prefix}: {msg}"

@@ -509,10 +509,11 @@ class EngineManager:
                 ["schtasks", "/Create", "/TN", STARTUP_TASK_NAME, "/TR", cmd, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 creationflags=flags,
             )
             if res.returncode != 0:
-                return False, f"Görev oluşturulamadı: {res.stderr.strip()}"
+                return False, f"Görev oluşturulamadı: {(res.stderr or res.stdout or '').strip()}"
             cls._set_run_value(None)
             return True, "Windows açılışında otomatik başlatma (Yüksek Yetki) etkinleştirildi."
 
