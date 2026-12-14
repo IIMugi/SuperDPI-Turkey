@@ -56,11 +56,16 @@ pub struct ProxyConfig {
 pub fn pac_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/proxy.pac")
 }
-pub fn runonce(port: u16) -> String {
+fn reset_command(condition: &str) -> String {
     format!(
-        r#"powershell -NoP -NonI -W Hidden -C "$k='HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings';if((Get-ItemProperty $k).AutoConfigURL -eq '{}'){{Remove-ItemProperty $k AutoConfigURL}}""#,
-        pac_url(port)
+        r#"powershell -NoP -NonI -W Hidden -C "$k='HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings';if((Get-ItemProperty $k).AutoConfigURL {condition}){{Remove-ItemProperty $k AutoConfigURL}}""#
     )
+}
+pub fn runonce(port: u16) -> String {
+    reset_command(&format!("-eq '{}'", pac_url(port)))
+}
+fn python_runonce(port: u16) -> String {
+    reset_command(&format!("-like '*:{port}/proxy.pac'"))
 }
 #[derive(Default)]
 pub struct Pac(Option<u16>);
@@ -70,7 +75,9 @@ impl Pac {
         ensure!(
             !cfg.manual
                 && (cfg.url.is_empty() || cfg.url == pac_url(port))
-                && (cfg.once.is_empty() || cfg.once == runonce(port)),
+                && (cfg.once.is_empty()
+                    || cfg.once == runonce(port)
+                    || cfg.once == python_runonce(port)),
             "Manuel proxy veya başka bir PAC kaydı etkin."
         );
         m.perform(Action::SetPac(port))?;

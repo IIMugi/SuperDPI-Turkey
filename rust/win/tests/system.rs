@@ -95,6 +95,32 @@ fn shutdown() {
     assert_eq!(b.proxy.once, runonce(9900))
 }
 #[test]
+fn python_runonce_migration() {
+    let legacy = r#"powershell -NoP -NonI -W Hidden -C "$k='HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings';if((Get-ItemProperty $k).AutoConfigURL -like '*:51234/proxy.pac'){Remove-ItemProperty $k AutoConfigURL}""#;
+    let mut f = admin();
+    let mut p = Pac::default();
+    for foreign in [
+        legacy.replace("51234", "51235"),
+        legacy.replace("powershell", "other"),
+        format!("{legacy} extra"),
+        runonce(51235),
+    ] {
+        f.proxy.once = foreign.clone();
+        assert!(p.start(&mut f, 51234).is_err());
+        assert_eq!(f.proxy.once, foreign);
+    }
+    f.proxy.once = legacy.into();
+    f.proxy.url = pac_url(51234);
+    f.proxy.manual = true;
+    assert!(p.start(&mut f, 51234).is_err());
+    f.proxy.manual = false;
+    assert!(!f.seen.contains(&Action::SetPac(51234)));
+    p.start(&mut f, 51234).unwrap();
+    assert_eq!(f.proxy.once, runonce(51234));
+    p.stop(&mut f).unwrap();
+    assert!(f.proxy.once.is_empty());
+}
+#[test]
 fn runonce_exact() {
     let s = runonce(62555);
     assert!(
