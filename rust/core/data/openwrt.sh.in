@@ -1,0 +1,26 @@
+#!/bin/sh
+# ==============================================================================
+# SuperDPI-Turkey v1.0 — OpenWrt Router Otomatik Zapret + DoH Yapılandırması
+# ==============================================================================
+
+opkg update
+opkg install luci-app-zapret zapret https-dns-proxy luci-app-https-dns-proxy
+
+mkdir -p /opt/zapret/ipset
+cat << 'EOF' > /opt/zapret/ipset/zapret-hosts-user.txt
+{blocked_txt}
+EOF
+
+cat << 'EOF' > /opt/zapret/ipset/zapret-hosts-user-exclude.txt
+{safe_txt}
+EOF
+
+uci set zapret.config.run_on_boot='1'
+uci set zapret.config.NFQWS_PORTS_TCP='80,443'
+uci set zapret.config.NFQWS_PORTS_UDP='443,50000-50099'
+uci set zapret.config.NFQWS_OPT="--filter-tcp=80 --hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt --hostlist-auto=/opt/zapret/ipset/zapret-hosts-user.txt --hostcase --dpi-desync=multidisorder --dpi-desync-split-pos=1,host+1,midsld --new --filter-tcp=443 --hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt --hostlist-auto=/opt/zapret/ipset/zapret-hosts-user.txt --dpi-desync=multidisorder --dpi-desync-split-pos=1,sniext+1,host+1,sld+1,midsld,endsld-1 --new --filter-udp=50000-50099 --filter-l7=discord,stun --dpi-desync=fake"
+uci commit zapret
+
+/etc/init.d/https-dns-proxy enable && /etc/init.d/https-dns-proxy restart
+/etc/init.d/zapret enable && /etc/init.d/zapret restart
+echo "OpenWrt üzerinde SuperDPI-Turkey aktif edildi!"
