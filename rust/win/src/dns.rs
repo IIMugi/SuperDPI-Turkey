@@ -1,6 +1,13 @@
 use super::*;
 pub const DNS_TASK: &str = "SuperDPI_DNSRecovery";
-pub const RECOVERY: &str = r"powershell -NoP -NonI -C Get-DnsClientServerAddress|?{$_.ServerAddresses -match '^(127[.]0[.]0[.]1|::1)$'}|%{Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -EA Stop};schtasks /Delete /TN SuperDPI_DNSRecovery /F";
+// Reset both families only on the adapter carrying our exact IPv4 server pair.
+pub const RECOVERY: &str = r"powershell -NoP -NonI -C Get-DnsClientServerAddress|?{($_.ServerAddresses -join ',') -eq '127.0.0.1,8.8.8.8'}|%{Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -EA Stop};schtasks /Delete /TN SuperDPI_DNSRecovery /F";
+pub fn recover(m: &mut impl Machine, backed_up: bool) -> Result<()> {
+    if backed_up {
+        restore(m)?;
+    }
+    Ok(())
+}
 pub fn restore(m: &mut impl Machine) -> Result<()> {
     m.perform(Action::Admin)?;
     m.perform(Action::Restore)?;
@@ -89,7 +96,8 @@ pub fn restore_script(text: &str) -> Result<String> {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         s += &select(&a);
         s += "Set-DnsClientServerAddress -InterfaceIndex $i -ResetServerAddresses;";
-        if !ips.is_empty() && !ips.iter().any(|ip| ip.is_loopback()) {
+        let own = matches!(ips.as_slice(),[a,b,..] if a.to_string()=="127.0.0.1" && b.to_string()=="8.8.8.8");
+        if !ips.is_empty() && !own {
             let list = ips
                 .iter()
                 .map(|ip| format!("'{ip}'"))
@@ -132,4 +140,20 @@ pub(crate) fn apply_dns(path: &Path, v6: bool) -> Result<()> {
     s += "Clear-DnsClientCache;Write-Output 'OK'";
     ensure!(ps(&s)? == "OK", "DNS uygulanamadı");
     Ok(())
+}
+
+#[test]
+fn turkish_utf8() {
+    assert_eq!(
+        ps("Write-Output 'Yerel Ağ Bağlantısı'").unwrap(),
+        "Yerel Ağ Bağlantısı"
+    );
+}
+#[test]
+fn backup_kept() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("backup");
+    fs::write(&p, "original").unwrap();
+    assert!(backup(&p).is_err());
+    assert_eq!(fs::read_to_string(p).unwrap(), "original");
 }

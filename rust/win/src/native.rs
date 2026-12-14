@@ -197,3 +197,19 @@ pub fn watch_session(cb: impl Fn() + Send + Sync + 'static) -> Result<Watcher> {
     });
     Ok(Watcher(rx.recv_timeout(Duration::from_secs(2))?, Some(t)))
 }
+
+#[test]
+fn session_messages() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watcher = watch_session(move || {
+        let _ = tx.send(());
+    })
+    .unwrap();
+    // SAFETY: message sent synchronously to our own test window while the watcher lives.
+    unsafe {
+        SendMessageW(watcher.0 as HWND, WM_ENDSESSION, 0, 0);
+        assert!(rx.try_recv().is_err());
+        SendMessageW(watcher.0 as HWND, WM_ENDSESSION, 1, 0);
+    }
+    rx.recv_timeout(Duration::from_secs(1)).unwrap();
+}

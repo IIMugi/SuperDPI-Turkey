@@ -390,11 +390,24 @@ impl App {
         let mut rows = self.store.snapshot().into_iter().collect::<Vec<_>>();
         rows.sort_by_key(|(_, s)| *s == Direct);
         let count = |st| rows.iter().filter(|(_, s)| *s == st).count();
-        ui.horizontal(|ui|{ui.strong(format!("Toplam Öğrenilen Site: {}    |    Normal: {}    |    Hızlı Bölme: {}    |    2-Bayt Mikro: {}",rows.len(),count(Direct),count(Fast),count(Micro)));
- ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
- if btn(ui,"Hafızayı Sıfırla",RED,124.,30.){self.store.edit(|r|r.clear())}
- if btn(ui,"Yenile",GRAY,84.,30.){ui.ctx().request_repaint()}
- });});
+        let totals = format!(
+            "Toplam Öğrenilen Site: {}    |    Normal: {}    |    Hızlı Bölme: {}    |    2-Bayt Mikro: {}",
+            rows.len(),
+            count(Direct),
+            count(Fast),
+            count(Micro)
+        );
+        ui.horizontal(|ui| {
+            ui.strong(totals);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if btn(ui, "Hafızayı Sıfırla", RED, 124., 30.) {
+                    self.store.edit(|r| r.clear())
+                }
+                if btn(ui, "Yenile", GRAY, 84., 30.) && !self.busy {
+                    self.send(Job::Refresh)
+                }
+            });
+        });
         ui.horizontal(|ui| {
             ui.add_sized(
                 [ui.available_width() - 370., 34.],
@@ -425,7 +438,11 @@ impl App {
         });
         if rows.is_empty() {
             ui.add_space(36.);
-            ui.vertical_centered(|ui|{ui.strong("Henüz öğrenilen site kaydı yok.");muted(ui,"'Başlat' butonuna basıp tarayıcıda sitelere girdikçe Oto-Pilot hangi sitenin normal, hangisinin engelli olduğunu burada canlı listeler.");});
+            let desc = "'Başlat' butonuna basıp tarayıcıda sitelere girdikçe Oto-Pilot hangi sitenin normal, hangisinin engelli olduğunu burada canlı listeler.";
+            ui.vertical_centered(|ui| {
+                ui.strong("Henüz öğrenilen site kaydı yok.");
+                muted(ui, desc);
+            });
         }
         ScrollArea::vertical().show_rows(ui, 42., rows.len(), |ui, range| {
             for i in range {
@@ -520,22 +537,80 @@ impl App {
         });
     }
     fn dns(&mut self, ui: &mut Ui) {
-        ui.columns(2,|col|{
- card(CARD).show(&mut col[0],|ui|{ui.heading("Parçalı-TLS DoH Kalkanı");muted(ui,"Akıllı Oto-Pilot kendi içinde zaten gömülü Parçalı-TLS Cloudflare DoH kullanır (ek ayara gerek yoktur). Ancak çekirdek Zapret modları için sistem genelinde DNS kalkanını buradan yönetebilirsiniz.");
- ui.colored_label(CYAN,if self.message.is_empty(){"Durum: Hazır."}else{&self.message});
- for (label,c,j) in [("İSS DNS Zehirlenmesi Kontrol Et",BLUE,Job::Check),("Sistem Parçalı-DoH Kalkanı Uygula",GREEN,Job::Apply),("Varsayılan (Otomatik DHCP) DNS'e Dön",GRAY,Job::Restore)]{
- if btn(ui,label,c,ui.available_width(),36.)&&!self.busy{self.send(j)}}
- if ui.checkbox(&mut self.s.auto_apply_doh,"Çekirdek taramasında DNS engeli varsa DoH aç").changed(){self.save()}
- });
- card(CARD).show(&mut col[1],|ui|{ui.heading("Hızlı Test Hedefleri");muted(ui,"Test listesine özel site ekleyip 'Siteleri Test Et' butonuyla anlık erişimi doğrulayabilirsin.");
- ui.horizontal(|ui|{ui.add_sized([ui.available_width()-84.,34.],egui::TextEdit::singleline(&mut self.target).hint_text("örn: newgrounds.com"));
- if btn(ui,"+ Ekle",PURPLE,76.,34.)&&let Some(h)=domain(&self.target)&&!self.s.domains().contains(&h){self.s.custom_domains.push(h);self.target.clear();self.save()}});
- ScrollArea::vertical().show(ui,|ui|for h in self.s.domains(){ui.horizontal(|ui|{
- ui.strong(&h);if let Some(r)=self.probes.iter().find(|v|v.host==h){if let Some(code)=r.code{ui.colored_label(CYAN,format!("AÇIK ({} ms, HTTP {code})",r.elapsed));}else{ui.colored_label(C::LIGHT_RED,"ENGEL");}}
- if !TARGETS.contains(&h.as_str())&&ui.small_button("Sil").clicked(){self.s.custom_domains.retain(|x|x!=&h);self.save()}
- });});
- });
- });
+        let desc = "Akıllı Oto-Pilot kendi içinde zaten gömülü Parçalı-TLS Cloudflare DoH kullanır (ek ayara gerek yoktur). Ancak çekirdek Zapret modları için sistem genelinde DNS kalkanını buradan yönetebilirsiniz.";
+        let hint = "Test listesine özel site ekleyip 'Siteleri Test Et' butonuyla anlık erişimi doğrulayabilirsin.";
+        ui.columns(2, |col| {
+            card(CARD).show(&mut col[0], |ui| {
+                ui.heading("Parçalı-TLS DoH Kalkanı");
+                muted(ui, desc);
+                ui.colored_label(
+                    CYAN,
+                    if self.message.is_empty() {
+                        "Durum: Hazır."
+                    } else {
+                        &self.message
+                    },
+                );
+                for (label, c, j) in [
+                    ("İSS DNS Zehirlenmesi Kontrol Et", BLUE, Job::Check),
+                    ("Sistem Parçalı-DoH Kalkanı Uygula", GREEN, Job::Apply),
+                    ("Varsayılan (Otomatik DHCP) DNS'e Dön", GRAY, Job::Restore),
+                ] {
+                    if btn(ui, label, c, ui.available_width(), 36.) && !self.busy {
+                        self.send(j)
+                    }
+                }
+                if ui
+                    .checkbox(
+                        &mut self.s.auto_apply_doh,
+                        "Çekirdek taramasında DNS engeli varsa DoH aç",
+                    )
+                    .changed()
+                {
+                    self.save()
+                }
+            });
+            card(CARD).show(&mut col[1], |ui| {
+                ui.heading("Hızlı Test Hedefleri");
+                muted(ui, hint);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [ui.available_width() - 84., 34.],
+                        egui::TextEdit::singleline(&mut self.target)
+                            .hint_text("örn: newgrounds.com"),
+                    );
+                    if btn(ui, "+ Ekle", PURPLE, 76., 34.)
+                        && let Some(h) = domain(&self.target)
+                        && !self.s.domains().contains(&h)
+                    {
+                        self.s.custom_domains.push(h);
+                        self.target.clear();
+                        self.save()
+                    }
+                });
+                ScrollArea::vertical().show(ui, |ui| {
+                    for h in self.s.domains() {
+                        ui.horizontal(|ui| {
+                            ui.strong(&h);
+                            if let Some(r) = self.probes.iter().find(|v| v.host == h) {
+                                if let Some(code) = r.code {
+                                    ui.colored_label(
+                                        CYAN,
+                                        format!("AÇIK ({} ms, HTTP {code})", r.elapsed),
+                                    );
+                                } else {
+                                    ui.colored_label(C::LIGHT_RED, "ENGEL");
+                                }
+                            }
+                            if !TARGETS.contains(&h.as_str()) && ui.small_button("Sil").clicked() {
+                                self.s.custom_domains.retain(|x| x != &h);
+                                self.save()
+                            }
+                        });
+                    }
+                });
+            });
+        });
     }
     fn modem(&mut self, ui: &mut Ui) {
         muted(
@@ -572,7 +647,11 @@ impl App {
             );
             save = btn(ui, ".sh Dosyası Kaydet", PURPLE, 175., 34.);
         });
-        let code = modem(&self.dir, &self.store.snapshot(), self.openwrt);
+        let code = if self.dir.as_os_str().is_empty() {
+            String::new()
+        } else {
+            modem(&self.dir, &self.store.snapshot(), self.openwrt)
+        };
         if copy {
             ui.ctx().copy_text(code.clone());
             self.copied = Some(Instant::now())
@@ -673,6 +752,11 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.render(ctx);
+    }
+}
+impl App {
+    fn render(&mut self, ctx: &egui::Context) {
         self.drain(ctx);
         if self.minimize {
             self.minimize = false;
@@ -799,4 +883,58 @@ pub fn run(root: PathBuf, minimize: bool, auto: bool) -> Result<()> {
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+pub fn check_layout() -> Result<()> {
+    let ctx = egui::Context::default();
+    let (jobs, _rx) = mpsc::channel();
+    let (_tx, events) = mpsc::channel();
+    let bus = Channel {
+        jobs,
+        events,
+        cancel: Arc::default(),
+        _watcher: None,
+    };
+    let store = Arc::new(Store::memory());
+    store.edit(|routes| routes.record("test.example", Direct));
+    let mut app = App {
+        dir: PathBuf::new(),
+        s: Settings::parse("{}"),
+        store,
+        bus,
+        tray: None,
+        tray_state: (false, false),
+        tab: 0,
+        active: None,
+        admin: false,
+        startup: false,
+        scan: false,
+        busy: false,
+        closed: false,
+        isp: "Çevrimdışı".into(),
+        message: String::new(),
+        save_error: false,
+        logs: VecDeque::new(),
+        progress: 0,
+        probes: vec![],
+        rule: String::new(),
+        method: Micro,
+        target: String::new(),
+        openwrt: false,
+        copied: None,
+        minimize: false,
+    };
+    for tab in 0..TABS.len() {
+        app.tab = tab;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(980., 720.),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| app.render(ctx));
+        ensure!(output.shapes.len() > 10, "Sekme çizilemedi");
+    }
+    Ok(())
 }

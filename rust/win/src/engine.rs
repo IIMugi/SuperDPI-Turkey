@@ -121,6 +121,12 @@ pub fn repair(root: &Path) -> Result<()> {
     }
     check(root)
 }
+fn noninteractive(cmd: &mut Command) {
+    cmd.creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+}
 impl Windows {
     pub(crate) fn launch(&mut self, id: &str) -> Result<()> {
         ensure!(admin());
@@ -155,17 +161,29 @@ impl Windows {
                     cmd.arg(a);
                 }
             }
-            let child = cmd
-                .current_dir(root.join(&spec.cwd))
-                .creation_flags(0x08000000)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
+            noninteractive(&mut cmd);
+            let child = cmd.current_dir(root.join(&spec.cwd)).spawn()?;
             self.children.push(child);
         }
         thread::sleep(Duration::from_millis(750));
         self.perform(Action::Health)?;
         Ok(())
     }
+}
+
+#[test]
+fn stderr_does_not_block() {
+    let mut c = Command::new(system(r"WindowsPowerShell\v1.0\powershell.exe").unwrap());
+    noninteractive(&mut c);
+    let mut child = c
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Error.Write(('x' * 2000000))",
+        ])
+        .spawn()
+        .unwrap();
+    assert!(child.stderr.is_none());
+    assert!(child.wait().unwrap().success());
 }

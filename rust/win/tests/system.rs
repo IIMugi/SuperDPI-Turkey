@@ -176,7 +176,7 @@ fn dns_injection() {
     assert!(
         RECOVERY.len() <= 261
             && RECOVERY.contains("-ResetServerAddresses")
-            && RECOVERY.contains("::1")
+            && RECOVERY.contains("-InterfaceIndex")
     )
 }
 #[test]
@@ -241,4 +241,29 @@ fn staged() {
 fn handles() {
     assert!(!handle_ok(usize::MAX) && !handle_ok(0) && handle_ok(0x180000104));
     assert_eq!(superdpi_core::game("CS2.exe"), Some("Counter-Strike 2"))
+}
+
+#[test]
+fn recovery() {
+    let mut b = admin();
+    recover(&mut b, false).unwrap();
+    assert!(b.seen.is_empty());
+    b.saved = true;
+    b.admin = false;
+    assert!(recover(&mut b, true).is_err());
+    assert!(b.saved);
+    b.admin = true;
+    recover(&mut b, true).unwrap();
+    assert!(!b.saved);
+    assert!(RECOVERY.contains("127.0.0.1,8.8.8.8"));
+}
+#[test]
+fn dry_description() {
+    assert!(Action::SetPac(50123).explain().contains(&pac_url(50123)));
+    assert!(
+        Action::StartupTask(true)
+            .explain()
+            .contains("--autostart-connect")
+    );
+    assert!(Action::Recovery(true).explain().contains("ONSTART"));
 }

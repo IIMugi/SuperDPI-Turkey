@@ -73,13 +73,23 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 fn isolated(dir: PathBuf, test: bool) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if test {
+        ui::check_layout()?;
+    }
     let rt = runtime()?;
+    let scratch;
     let store = Arc::new(if test {
         Store::memory()
     } else {
-        Store::open(&dir.join("config"))
+        scratch = tempfile::tempdir_in(dir)?;
+        Store::open(scratch.path())
     });
-    let proxy = rt.block_on(Proxy::start(0, store.clone(), true, Arc::new(|_| {})))?;
+    let log: superdpi_net::Log = Arc::new(move |s| {
+        if !test && s.contains(" tcp_ready ") {
+            println!("TCP {s}");
+        }
+    });
+    let proxy = rt.block_on(Proxy::start(0, store.clone(), true, log))?;
     let addr = proxy.addr;
     let result = if test {
         rt.block_on(async {
@@ -125,7 +135,7 @@ fn main() -> Result<()> {
         Mode::Measure => isolated(root, false),
         Mode::Dry => {
             for action in dry()? {
-                println!("{action:?}");
+                println!("{}", action.explain());
             }
             Ok(())
         }

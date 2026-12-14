@@ -81,3 +81,56 @@ fn nonblocking_status() {
     ));
     t.join().unwrap()
 }
+
+#[test]
+fn isp_https() {
+    assert!(worker::ISP_URL.starts_with("https://"))
+}
+#[cfg(feature = "live-tests")]
+#[test]
+fn live_isp() {
+    assert!(worker::detect().is_some_and(|s| !s.is_empty()))
+}
+
+#[test]
+fn five_tabs() {
+    ui::check_layout().unwrap();
+}
+
+#[test]
+fn hybrid_closes_listener() {
+    let rt = runtime().unwrap();
+    let mut proxy = Some(
+        rt.block_on(Proxy::start(
+            0,
+            Arc::new(Store::memory()),
+            true,
+            Arc::new(|_| {}),
+        ))
+        .unwrap(),
+    );
+    let addr = proxy.as_ref().unwrap().addr;
+    let result = worker::complete_start(&rt, &mut proxy, |port| {
+        assert_eq!(port, Some(addr.port()));
+        anyhow::bail!("simulated engine failure")
+    });
+    assert!(result.is_err());
+    assert!(proxy.is_none());
+    assert!(std::net::TcpListener::bind(addr).is_ok());
+}
+#[test]
+fn failed_backup_closes_forwarder() {
+    let rt = runtime().unwrap();
+    let forwarder = rt.block_on(superdpi_net::Forwarder::start(0)).unwrap();
+    let port = forwarder.port;
+    let mut current = None;
+    let result = worker::complete_shield(
+        &rt,
+        &mut current,
+        forwarder,
+        Err(anyhow::anyhow!("backup failed")),
+        false,
+    );
+    assert!(result.is_err() && current.is_none());
+    assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok());
+}

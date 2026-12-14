@@ -361,3 +361,34 @@ impl Machine for Windows {
         Ok(String::new())
     }
 }
+
+impl Action {
+    pub fn explain(&self) -> String {
+        let start = "SuperDPI-Turkey.exe --minimized --autostart-connect";
+        match self {
+            Self::ReadProxy => format!(r"HKCU\{INTERNET} altında ProxyEnable ve AutoConfigURL oku. RunOnce değerini denetle."),
+            Self::SetPac(p) => format!(r"HKCU\{ONCE}\{RESET} için temizlik kaydı oluştur. AutoConfigURL = {}. WinINet 39 ve 37.",pac_url(*p)),
+            Self::RemovePac(p) => format!("Yalnız {} ve eşleşen RunOnce kaydını kaldır.",pac_url(*p)),
+            Self::Admin => "Yönetici yetkisini denetle.".into(),
+            Self::Backup => r"Etkin fiziksel ağ kartlarının DNS ayarlarını config\dns_backup.json içine yedekle.".into(),
+            Self::DropBackup => "Başarıyla geri alınan veya uygulanmamış DNS yedeğini kaldır.".into(),
+            Self::Recovery(true) => format!("{DNS_TASK} görevini SYSTEM ONSTART olarak oluştur. Açılışta yerel DNS çiftini bulup iki adres ailesini sıfırla."),
+            Self::Recovery(false) => format!("{DNS_TASK} görevini kaldır."),
+            Self::Apply(v6) => format!("Yedekteki kartlara 127.0.0.1, 8.8.8.8{} uygula. DNS önbelleğini temizle.",if *v6{", ::1"}else{""}),
+            Self::Restore => "Yedekteki bağdaştırıcıları doğrula ve DNS ayarlarını geri yükle.".into(),
+            Self::StartupTask(true)=>format!("Korunan dizinde {TASK} ONLOGON HIGHEST görevi oluştur. {start}"),
+            Self::StartupTask(false)=>format!("{TASK} görevini kaldır."),
+            Self::Run(true)=> format!(r"HKCU\{RUN}\SuperDPI-Turkey = {start}"),
+            Self::Run(false)=> format!(r"HKCU\{RUN}\SuperDPI-Turkey kaydını kaldır."),
+            Self::Launch(id)=>format!("{} profilinin SHA256 değerlerini denetle. Başlatılacak komutlar {:#?}", id,profile(id).commands),
+            Self::Stop=> "Yalnız bu örneğin başlattığı motorları durdur.".into(),
+            Self::Repair=> "Eksik veya değişmiş motorları geçici dizine indir, SHA256 denetiminden sonra kur.".into(),
+            Self::Check=> "Motor dosyalarını doğrula.".into(),
+            Self::Game=> "Süreç listesinde oyun ara.".into(),
+            Self::Health=> "Motorların çalıştığını denetle.".into(),
+            Self::Cleanup=> "Varsa GoodbyeDPI, zapret, winws1, winws2, WinDivert ve WinDivert14 hizmetlerini durdurmayı dene.".into(),
+            Self::Elevate=> "UAC ile yönetici olarak yeniden başlat.".into(),
+            Self::IsStartup=> "Başlangıç kaydını sorgula.".into(),
+        }
+    }
+}

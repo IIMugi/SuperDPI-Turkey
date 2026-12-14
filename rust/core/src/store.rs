@@ -94,7 +94,13 @@ impl Settings {
         else {
             return s;
         };
-        macro_rules! set {($($k:ident),*)=>{$(if let Some(a)=v.remove(stringify!($k)).and_then(|x|serde_json::from_value(x).ok()){s.$k=a;})*}}
+        macro_rules! set {
+            ($($k:ident),*) => {
+                $(if let Some(a) = v.remove(stringify!($k)).and_then(|x| serde_json::from_value(x).ok()) {
+                    s.$k = a;
+                })*
+            }
+        }
         set!(
             active_profile_id,
             auto_apply_doh,
@@ -361,6 +367,26 @@ impl Store {
         {
             let _ = tx.try_send(Msg::Write);
         }
+    }
+    pub fn refresh(&self) -> io::Result<()> {
+        if self.tx.is_none() {
+            return Ok(());
+        }
+        self.flush()?;
+        let mut current = self.shared.r.lock();
+        // Don't overwrite edits that arrived while waiting for the writer.
+        if current.dirty {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let mut loaded = Routes::load(&self.shared.dir);
+        if loaded.invalid {
+            *self.shared.error.lock() = true;
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        loaded.pending = std::mem::take(&mut current.pending);
+        *current = loaded;
+        *self.shared.error.lock() = false;
+        Ok(())
     }
     pub fn flush(&self) -> io::Result<()> {
         let (tx, rx) = mpsc::channel();

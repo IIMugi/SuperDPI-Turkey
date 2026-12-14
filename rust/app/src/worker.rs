@@ -24,6 +24,7 @@ pub enum Job {
     Repair,
     Cleanup,
     Elevate,
+    Refresh,
     Guard(bool),
     Quit,
 }
@@ -80,6 +81,34 @@ pub fn activate(
     }
     Ok(best)
 }
+pub(crate) fn complete_start(
+    rt: &tokio::runtime::Runtime,
+    proxy: &mut Option<Proxy>,
+    start: impl FnOnce(Option<u16>) -> Result<()>,
+) -> Result<()> {
+    let result = start(proxy.as_ref().map(|p| p.addr.port()));
+    if result.is_err()
+        && let Some(p) = proxy.take()
+    {
+        rt.block_on(p.stop());
+    }
+    result
+}
+pub(crate) fn complete_shield(
+    rt: &tokio::runtime::Runtime,
+    current: &mut Option<Forwarder>,
+    f: Forwarder,
+    result: Result<()>,
+    backup: bool,
+) -> Result<()> {
+    // A failed rollback needs the listener until a retry succeeds.
+    if result.is_err() && !backup {
+        rt.block_on(f.stop())
+    } else {
+        *current = Some(f);
+    }
+    result
+}
 struct Worker {
     win: Windows,
     rt: tokio::runtime::Runtime,
@@ -106,9 +135,8 @@ impl Worker {
         result
     }
     fn restore(&mut self) -> Result<()> {
-        if self.win.backup().try_exists()? {
-            win::restore(&mut self.win)?;
-        }
+        let saved = self.win.backup().try_exists()?;
+        win::recover(&mut self.win, saved)?;
         if let Some(f) = self.forwarder.take() {
             self.rt.block_on(f.stop())
         }
@@ -125,12 +153,13 @@ impl Worker {
         );
         let f = self.rt.block_on(Forwarder::start(53))?;
         let result = win::shield(&mut self.win, f.ipv6);
-        if result.is_err() && !self.win.backup().exists() {
-            self.rt.block_on(f.stop())
-        } else {
-            self.forwarder = Some(f)
-        }
-        result
+        complete_shield(
+            &self.rt,
+            &mut self.forwarder,
+            f,
+            result,
+            self.win.backup().try_exists().unwrap_or(true),
+        )
     }
     fn start(&mut self, id: &str, system: bool, auto: bool) -> Result<()> {
         let p = profile(id);
@@ -157,18 +186,19 @@ impl Worker {
                 }),
             ))?);
         }
-        let result = (|| {
+        complete_start(&self.rt, &mut self.proxy, |port| {
             win::engines(&mut self.win, id)?;
-            if system && let Some(ref proxy) = self.proxy {
-                self.pac.lock().start(&mut self.win, proxy.addr.port())?;
+            if system
+                && let Some(port) = port
+                && let Err(e) = self.pac.lock().start(&mut self.win, port)
+            {
+                self.win.perform(Action::Stop)?;
+                return Err(e);
             }
-            self.active = Some(p.id.clone());
             Ok(())
-        })();
-        if result.is_err() {
-            self.stop()?
-        }
-        result
+        })?;
+        self.active = Some(p.id.clone());
+        Ok(())
     }
     fn port(&self) -> Option<u16> {
         self.proxy.as_ref().map(|p| p.addr.port())
@@ -279,13 +309,19 @@ impl Worker {
                 self.win.perform(Action::Repair)?;
                 self.send(Event::Message("SHA256 doğrulandı.".into()))
             }
+            Job::Refresh => {
+                self.store.refresh()?;
+                self.send(Event::Message("Site listesi yenilendi.".into()))
+            }
             Job::Guard(v) => self.guard = v,
             Job::Quit | Job::Elevate => {
                 self.stop()?;
                 if self.forwarder.is_some() || win::admin() {
                     self.restore()?
                 }
-                self.store.flush()?;
+                if self.store.flush().is_err() {
+                    self.send(Event::Message("Öğrenilen kurallar kaydedilemedi.".into()));
+                }
                 if matches!(j, Job::Elevate) {
                     self.win.perform(Action::Elevate)?;
                 }
@@ -312,6 +348,11 @@ impl Worker {
         Ok(())
     }
     fn run(mut self, rx: Receiver<Job>) {
+        if self.win.perform(Action::Check).is_err() {
+            self.send(Event::Message(
+                "Çekirdek motorları eksik. Sürücüsüz Motor hazır.".into(),
+            ));
+        }
         if let Ok(status) = self.win.perform(Action::IsStartup) {
             self.send(Event::Startup(status != "no"));
             if status == "unsafe" {
@@ -369,7 +410,7 @@ impl Worker {
     }
 }
 pub const ISP_URL: &str = "https://ipinfo.io/json";
-fn detect() -> Option<String> {
+pub(crate) fn detect() -> Option<String> {
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
         .no_proxy()
@@ -399,14 +440,14 @@ pub struct Channel {
     pub jobs: Sender<Job>,
     pub events: Receiver<Event>,
     pub cancel: Arc<AtomicBool>,
-    _watcher: win::Watcher,
+    pub(crate) _watcher: Option<win::Watcher>,
 }
 pub fn start_worker(root: PathBuf, store: Arc<Store>, s: &Settings) -> Result<Channel> {
     let (jobs, rx) = mpsc::channel();
     let (tx, events) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let pac = Arc::new(Mutex::new(Pac::default()));
-    let mut watcher = Windows::new(root.clone());
+    let watcher = Windows::new(root.clone());
     let hook = pac.clone();
     let w = win::watch_session(move || {
         let _ = hook.lock().session(&mut Windows::new(root.clone()), true);
@@ -418,11 +459,6 @@ pub fn start_worker(root: PathBuf, store: Arc<Store>, s: &Settings) -> Result<Ch
                 detect().unwrap_or_else(|| "Çevrimdışı / Tespit Edilemedi".into()),
             ));
         });
-    }
-    if watcher.perform(Action::Check).is_err() {
-        let _ = tx.send(Event::Message(
-            "Çekirdek motorları eksik. Sürücüsüz Motor hazır.".into(),
-        ));
     }
     let worker = Worker {
         win: watcher,
@@ -441,6 +477,6 @@ pub fn start_worker(root: PathBuf, store: Arc<Store>, s: &Settings) -> Result<Ch
         jobs,
         events,
         cancel,
-        _watcher: w,
+        _watcher: Some(w),
     })
 }

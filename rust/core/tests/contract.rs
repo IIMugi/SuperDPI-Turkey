@@ -45,8 +45,22 @@ fn fake_cert() {
     assert!(!tls::fake(v, "other.example"));
     assert!(!tls::fake(&v[..40], "target.example"));
 }
-proptest! {#![proptest_config(ProptestConfig::with_cases(2000))]
-#[test] fn wire_fuzz(mut blob in proptest::collection::vec(any::<u8>(),0..1024)){for mode in [Fast,Micro,Direct]{prop_assert_eq!(tls::parts(&blob,mode).concat(),&blob[..]);}tls::fake(&blob,"x.example");dns::answer(&blob,&blob);http::parse(&blob,1).ok();if blob.len()>6{blob[..6].copy_from_slice(&[22,3,1,0,128,1]);tls::sni(&blob);}}}
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+    #[test]
+    fn wire_fuzz(mut blob in proptest::collection::vec(any::<u8>(),0..1024)) {
+        for mode in [Fast,Micro,Direct] {
+            prop_assert_eq!(tls::parts(&blob,mode).concat(),&blob[..]);
+        }
+        tls::fake(&blob,"x.example");
+        dns::answer(&blob,&blob);
+        http::parse(&blob,1).ok();
+        if blob.len()>6 {
+            blob[..6].copy_from_slice(&[22,3,1,0,128,1]);
+            tls::sni(&blob);
+        }
+    }
+}
 #[test]
 fn names() {
     for (a, b) in [
@@ -249,4 +263,96 @@ fn isp_modem() {
         );
         assert_eq!(s.contains("uci set zapret.config"), open)
     }
+}
+
+#[test]
+fn pac_in_js() {
+    // Optional evaluator for development only. Neither build nor exe needs Node.
+    let js = format!(
+        r#"
+    function isPlainHostName(h) {{return h.indexOf('.')<0;}}
+    function shExpMatch(s,p) {{return p[0]==='*'?s.endsWith(p.slice(1)):s.startsWith(p.slice(0,-1));}}
+    {}
+    for (const h of ['extra.example','x.extra.example','google.com','www.google.com','rr1.googlevideo.com'])
+        if (FindProxyForURL('',h)!=='DIRECT') process.exit(2);
+    for (const h of ['breakfast.com','notgoogle.com','evil.com.attacker.net','example.net'])
+        if (!FindProxyForURL('',h).startsWith('PROXY ')) process.exit(3);
+    "#,
+        pac(60000, &["extra.example", "bad'}"])
+    );
+    match std::process::Command::new("node")
+        .args(["-e", &js])
+        .status()
+    {
+        Ok(rc) => assert!(rc.success()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => assert!(!js.contains("bad'")),
+        Err(e) => panic!("{e}"),
+    }
+}
+#[test]
+fn on_disk_compatibility() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let file = p.join("learned_domains.json");
+    fs::write(&file,r#"{"a.example":"SPLIT_FAST","b.example":"MICRO_2B","c.example":"DIRECT","new.example":"FUTURE","null.example":null}"#).unwrap();
+    let store = Store::open(p);
+    assert_eq!(store.get("www.a.example"), Some(Fast));
+    assert_eq!(store.get("b.example"), Some(Micro));
+    store.edit(|r| r.stage("a.example", Micro));
+    store.edit(|r| r.record("d.example", Direct));
+    store.flush().unwrap();
+    let read = || serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(read()["a.example"], "SPLIT_FAST");
+    assert_eq!(read()["new.example"], "FUTURE");
+    store.edit(|r| r.settle("a.example", Direct));
+    store.flush().unwrap();
+    assert_eq!(read()["a.example"], "DIRECT");
+    let cfg = Settings::parse(
+        r#"{"active_profile_id":"native_anticheat_proxy","custom_domains":["x.example"],"extra":7,"last_scan_summary":"ığüşçöİ"}"#,
+    );
+    cfg.save(p).unwrap();
+    let back = Settings::parse(&fs::read_to_string(p.join("settings.json")).unwrap());
+    assert_eq!(back.last_scan_summary, "ığüşçöİ");
+    assert_eq!(back.extra["extra"], 7);
+}
+#[test]
+fn malformed_store_is_not_overwritten() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("learned_domains.json");
+    fs::write(&path, "{").unwrap();
+    let s = Store::open(d.path());
+    s.edit(|r| r.record("new.example", Direct));
+    assert!(s.flush().is_err());
+    assert!(s.failed());
+    assert_eq!(fs::read_to_string(path).unwrap(), "{");
+}
+#[test]
+fn strict_http() {
+    for h in [
+        "GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "GET http://a.example/ HTTP/1.1\r\nHost: b.example\r\n\r\n",
+    ] {
+        assert!(http::parse(h.as_bytes(), 50000).is_err())
+    }
+    let head = b"GET / HTTP/1.1\r\nhost: example.com\r\n\r\n";
+    assert!(
+        http::rewrite(head, false)
+            .unwrap()
+            .windows(5)
+            .any(|w| w == b"host:")
+    );
+}
+
+#[test]
+fn refresh_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("learned_domains.json");
+    let store = Store::open(dir.path());
+    fs::write(&path, r#"{"mirror.example":"MICRO_2B"}"#).unwrap();
+    store.refresh().unwrap();
+    assert_eq!(store.get("mirror.example"), Some(Micro));
+    fs::write(&path, "[").unwrap();
+    assert!(store.refresh().is_err());
+    assert_eq!(store.get("mirror.example"), Some(Micro));
 }
