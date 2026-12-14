@@ -303,7 +303,7 @@ enum Msg {
 }
 pub struct Store {
     shared: Arc<Shared>,
-    tx: mpsc::SyncSender<Msg>,
+    tx: Option<mpsc::SyncSender<Msg>>,
 }
 impl Store {
     pub fn open(dir: &Path) -> Self {
@@ -329,7 +329,20 @@ impl Store {
             }
             let _ = w.persist();
         });
-        Self { shared, tx }
+        Self {
+            shared,
+            tx: Some(tx),
+        }
+    }
+    pub fn memory() -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                dir: PathBuf::new(),
+                r: Mutex::new(Routes::default()),
+                error: Mutex::new(false),
+            }),
+            tx: None,
+        }
     }
     pub fn failed(&self) -> bool {
         *self.shared.error.lock()
@@ -343,13 +356,18 @@ impl Store {
     pub fn edit(&self, f: impl FnOnce(&mut Routes)) {
         let mut r = self.shared.r.lock();
         f(&mut r);
-        if r.dirty {
-            let _ = self.tx.try_send(Msg::Write);
+        if r.dirty
+            && let Some(tx) = &self.tx
+        {
+            let _ = tx.try_send(Msg::Write);
         }
     }
     pub fn flush(&self) -> io::Result<()> {
         let (tx, rx) = mpsc::channel();
-        self.tx
+        let Some(sender) = &self.tx else {
+            return Ok(());
+        };
+        sender
             .send(Msg::Flush(tx))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         rx.recv().map_err(|_| io::ErrorKind::BrokenPipe)?

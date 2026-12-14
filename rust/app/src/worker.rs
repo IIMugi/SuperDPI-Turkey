@@ -1,0 +1,446 @@
+use super::*;
+use anyhow::bail;
+use parking_lot::Mutex;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+    time::Instant,
+};
+use superdpi_core::{CONTROLS, Settings, profile, profiles};
+use superdpi_net::{Forwarder, Probe, check_dns, probe_all};
+use win::{Action, Machine, Pac, Windows};
+pub enum Job {
+    Start(String, bool),
+    Stop,
+    Scan(Vec<String>, bool),
+    Test(Vec<String>),
+    Check,
+    Apply,
+    Restore,
+    Startup(bool, bool),
+    Repair,
+    Cleanup,
+    Elevate,
+    Guard(bool),
+    Quit,
+}
+pub enum Event {
+    Status(Option<String>),
+    Log(String),
+    Isp(String),
+    Startup(bool),
+    Message(String),
+    Probes(Vec<Probe>),
+    Progress(usize),
+    Score(usize, String),
+    Winner(Choice),
+    Ready,
+    Closed,
+}
+pub struct Choice {
+    pub index: usize,
+    pub hits: usize,
+    pub avg: f64,
+    pub probes: Vec<Probe>,
+}
+impl Choice {
+    pub fn better(&self, other: &Self) -> bool {
+        self.hits > other.hits
+            || self.hits == other.hits && (self.avg, self.index) < (other.avg, other.index)
+    }
+}
+pub fn score(index: usize, probes: Vec<Probe>) -> Choice {
+    let good = probes.iter().filter(|x| x.code.is_some());
+    let hits = good.clone().count();
+    let avg = if hits == 0 {
+        9999.0
+    } else {
+        (good.map(|x| x.elapsed).sum::<u128>() as f64 * 10. / hits as f64).round() / 10.
+    };
+    Choice {
+        index,
+        hits,
+        avg,
+        probes,
+    }
+}
+pub fn activate(
+    best: Option<Choice>,
+    cancelled: bool,
+    start: impl FnOnce(usize) -> Result<()>,
+) -> Result<Option<Choice>> {
+    if cancelled {
+        return Ok(None);
+    }
+    if let Some(ref b) = best {
+        start(b.index)?
+    }
+    Ok(best)
+}
+struct Worker {
+    win: Windows,
+    rt: tokio::runtime::Runtime,
+    proxy: Option<Proxy>,
+    forwarder: Option<Forwarder>,
+    pac: Arc<Mutex<Pac>>,
+    active: Option<String>,
+    guard: bool,
+    store: Arc<Store>,
+    tx: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+}
+impl Worker {
+    fn send(&self, e: Event) {
+        let _ = self.tx.send(e);
+    }
+    fn stop(&mut self) -> Result<()> {
+        let result = self.pac.lock().stop(&mut self.win);
+        self.win.perform(Action::Stop)?;
+        if let Some(p) = self.proxy.take() {
+            self.rt.block_on(p.stop())
+        }
+        self.active = None;
+        result
+    }
+    fn restore(&mut self) -> Result<()> {
+        if self.win.backup().try_exists()? {
+            win::restore(&mut self.win)?;
+        }
+        if let Some(f) = self.forwarder.take() {
+            self.rt.block_on(f.stop())
+        }
+        Ok(())
+    }
+    fn apply(&mut self) -> Result<()> {
+        if self.forwarder.is_some() {
+            return Ok(());
+        }
+        self.win.perform(Action::Admin)?;
+        ensure!(
+            !self.win.backup().try_exists()?,
+            "Önce DNS yedeğini geri yükleyin."
+        );
+        let f = self.rt.block_on(Forwarder::start(53))?;
+        let result = win::shield(&mut self.win, f.ipv6);
+        if result.is_err() && !self.win.backup().exists() {
+            self.rt.block_on(f.stop())
+        } else {
+            self.forwarder = Some(f)
+        }
+        result
+    }
+    fn start(&mut self, id: &str, system: bool, auto: bool) -> Result<()> {
+        let p = profile(id);
+        if p.requires_admin {
+            self.win.perform(Action::Admin)?;
+            ensure!(
+                !self.guard || self.win.perform(Action::Game)?.is_empty(),
+                "Oyun Koruması etkin. Sürücüsüz profil seçin."
+            )
+        }
+        self.stop()?;
+        if auto && p.needs_clean_dns && self.rt.block_on(check_dns("www.roblox.com")) == Some(true)
+        {
+            self.apply()?
+        }
+        if p.uses_native_proxy {
+            let tx = self.tx.clone();
+            self.proxy = Some(self.rt.block_on(Proxy::start(
+                if system { 8881 } else { 0 },
+                self.store.clone(),
+                p.smart_autopilot,
+                Arc::new(move |s| {
+                    let _ = tx.send(Event::Log(s));
+                }),
+            ))?);
+        }
+        let result = (|| {
+            win::engines(&mut self.win, id)?;
+            if system && let Some(ref proxy) = self.proxy {
+                self.pac.lock().start(&mut self.win, proxy.addr.port())?;
+            }
+            self.active = Some(p.id.clone());
+            Ok(())
+        })();
+        if result.is_err() {
+            self.stop()?
+        }
+        result
+    }
+    fn port(&self) -> Option<u16> {
+        self.proxy.as_ref().map(|p| p.addr.port())
+    }
+    fn scan(&mut self, sites: Vec<String>, auto: bool) -> Result<()> {
+        self.stop()?;
+        let mut best: Option<Choice> = None;
+        let mut perfect = 0;
+        let mut bad = self.rt.block_on(check_dns(
+            sites.first().map_or("discord.com", String::as_str),
+        )) == Some(true);
+        if bad && auto && win::admin() && !self.cancel.load(Ordering::Acquire) {
+            self.apply()?;
+            bad = self.rt.block_on(check_dns("www.roblox.com")) == Some(true)
+        }
+        for (i, p) in profiles().iter().enumerate() {
+            if self.cancel.load(Ordering::Acquire) {
+                break;
+            }
+            self.send(Event::Progress(i + 1));
+            if self.start(&p.id, false, false).is_err() {
+                self.send(Event::Score(i, "Atlandı".into()));
+                continue;
+            }
+            thread::sleep(Duration::from_millis(450));
+            let port = self.port();
+            let controls =
+                self.rt
+                    .block_on(probe_all(CONTROLS.map(str::to_owned).into(), port, false));
+            if controls.iter().any(|r| r.code.is_none()) || self.cancel.load(Ordering::Acquire) {
+                self.stop()?;
+                self.send(Event::Score(i, "Atlandı".into()));
+                continue;
+            }
+            let row = score(
+                i,
+                self.rt
+                    .block_on(probe_all(sites.clone(), port, bad && p.needs_clean_dns)),
+            );
+            self.stop()?;
+            self.send(Event::Score(
+                i,
+                format!("{}/{} Site | {:.0} ms", row.hits, sites.len(), row.avg),
+            ));
+            let full = row.hits == sites.len() && row.hits > 0;
+            perfect += usize::from(full);
+            let done = full && perfect >= 2 && row.avg < 450.;
+            if row.hits > 0 && best.as_ref().is_none_or(|r| row.better(r)) {
+                best = Some(row)
+            }
+            if done {
+                break;
+            }
+        }
+        let choice = activate(best, self.cancel.load(Ordering::Acquire), |idx| {
+            self.start(&profiles()[idx].id, true, false)
+        })?;
+        if self.cancel.load(Ordering::Acquire) {
+            self.stop()?;
+            self.send(Event::Message("Tarama iptal edildi.".into()))
+        } else if let Some(row) = choice {
+            self.send(Event::Winner(row))
+        } else {
+            self.send(Event::Message("Uygun profil bulunamadı.".into()))
+        }
+        Ok(())
+    }
+    fn dispatch(&mut self, j: Job) -> Result<()> {
+        match j {
+            Job::Start(id, a) => self.start(&id, true, a)?,
+            Job::Stop => self.stop()?,
+            Job::Scan(s, a) => self.scan(s, a)?,
+            Job::Test(s) => self.send(Event::Probes(self.rt.block_on(probe_all(
+                s,
+                self.port(),
+                false,
+            )))),
+            Job::Check => self.send(Event::Message(
+                match self.rt.block_on(check_dns("www.roblox.com")) {
+                    Some(true) => "Sistem DNS yanıtı farklı. DNS müdahalesi olabilir.",
+                    Some(false) => "DNS temiz.",
+                    None => "Şifreli DoH yanıtı alınamadı.",
+                }
+                .into(),
+            )),
+            Job::Apply => {
+                self.apply()?;
+                self.send(Event::Message("Yerel DoH Kalkanı aktif.".into()))
+            }
+            Job::Restore => {
+                self.restore()?;
+                self.send(Event::Message("DNS ayarları geri alındı.".into()))
+            }
+            Job::Startup(want, high) => {
+                let safe = self.win.protected();
+                let result = win::autostart(&mut self.win, want, high, safe);
+                let enabled = self.win.perform(Action::IsStartup)? != "no";
+                self.send(Event::Startup(enabled));
+                result?;
+            }
+            Job::Cleanup => {
+                self.stop()?;
+                self.win.perform(Action::Cleanup)?;
+                self.send(Event::Message("Servis temizliği tamamlandı.".into()))
+            }
+            Job::Repair => {
+                ensure!(self.active.is_none(), "Önce etkin profili durdurun.");
+                self.win.perform(Action::Repair)?;
+                self.send(Event::Message("SHA256 doğrulandı.".into()))
+            }
+            Job::Guard(v) => self.guard = v,
+            Job::Quit | Job::Elevate => {
+                self.stop()?;
+                if self.forwarder.is_some() || win::admin() {
+                    self.restore()?
+                }
+                self.store.flush()?;
+                if matches!(j, Job::Elevate) {
+                    self.win.perform(Action::Elevate)?;
+                }
+                self.send(Event::Closed);
+            }
+        }
+        Ok(())
+    }
+    fn health(&mut self) -> Result<()> {
+        if let Some(id) = self.active.as_ref()
+            && profile(id).requires_admin
+        {
+            if self.win.perform(Action::Health).is_err() {
+                self.stop()?;
+                bail!("Motor kapandı.")
+            }
+            if self.guard && !self.win.perform(Action::Game)?.is_empty() {
+                self.stop()?;
+                self.win.perform(Action::Cleanup)?;
+                self.start(&profiles()[0].id, true, false)?;
+                self.send(Event::Message("Oyun Koruması sürücüsüz moda geçti.".into()))
+            }
+        }
+        Ok(())
+    }
+    fn run(mut self, rx: Receiver<Job>) {
+        if let Ok(status) = self.win.perform(Action::IsStartup) {
+            self.send(Event::Startup(status != "no"));
+            if status == "unsafe" {
+                self.send(Event::Message(
+                    "Eski yüksek yetkili başlangıç görevini kaldırın.".into(),
+                ))
+            }
+        }
+        if self.win.backup().exists() && self.restore().is_err() {
+            self.send(Event::Message(
+                "DNS yedeği korunuyor. Yönetici olarak geri yükleyin.".into(),
+            ))
+        }
+        let mut health = Instant::now();
+        let mut tick = Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(400)) {
+                Ok(j) => {
+                    let quit = matches!(j, Job::Quit | Job::Elevate);
+                    let guard = matches!(j, Job::Guard(_));
+                    let result = self.dispatch(j);
+                    if let Err(e) = result {
+                        self.send(Event::Message(format!("İşlem başarısız. {e}")))
+                    } else if quit {
+                        break;
+                    }
+                    self.send(Event::Status(self.active.clone()));
+                    if !guard {
+                        self.send(Event::Ready)
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(_) => {
+                    let _ = self.stop();
+                    if self.forwarder.is_some() {
+                        let _ = self.restore();
+                    }
+                    break;
+                }
+            }
+            if health.elapsed() >= Duration::from_secs(5) {
+                health = Instant::now();
+                if let Err(e) = self.health() {
+                    self.send(Event::Message(e.to_string()))
+                }
+                self.send(Event::Status(self.active.clone()))
+            }
+            if tick.elapsed() >= Duration::from_secs(10) {
+                tick = Instant::now();
+                if self.pac.lock().tick(&mut self.win).is_err() {
+                    self.send(Event::Message("PAC ayarı yenilenemedi.".into()))
+                }
+            }
+        }
+    }
+}
+pub const ISP_URL: &str = "https://ipinfo.io/json";
+fn detect() -> Option<String> {
+    let client = reqwest::blocking::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok()?;
+    let data = client
+        .get(ISP_URL)
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<serde_json::Value>()
+        .ok()?;
+    let org = data["org"].as_str()?;
+    let name = superdpi_core::isp(org);
+    let asn = org.split_whitespace().next()?;
+    Some(
+        if asn.starts_with("AS") && asn[2..].parse::<u32>().is_ok() {
+            format!("{name} ({asn})")
+        } else {
+            name
+        },
+    )
+}
+pub struct Channel {
+    pub jobs: Sender<Job>,
+    pub events: Receiver<Event>,
+    pub cancel: Arc<AtomicBool>,
+    _watcher: win::Watcher,
+}
+pub fn start_worker(root: PathBuf, store: Arc<Store>, s: &Settings) -> Result<Channel> {
+    let (jobs, rx) = mpsc::channel();
+    let (tx, events) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let pac = Arc::new(Mutex::new(Pac::default()));
+    let mut watcher = Windows::new(root.clone());
+    let hook = pac.clone();
+    let w = win::watch_session(move || {
+        let _ = hook.lock().session(&mut Windows::new(root.clone()), true);
+    })?;
+    if s.isp_detect_enabled {
+        let t = tx.clone();
+        thread::spawn(move || {
+            let _ = t.send(Event::Isp(
+                detect().unwrap_or_else(|| "Çevrimdışı / Tespit Edilemedi".into()),
+            ));
+        });
+    }
+    if watcher.perform(Action::Check).is_err() {
+        let _ = tx.send(Event::Message(
+            "Çekirdek motorları eksik. Sürücüsüz Motor hazır.".into(),
+        ));
+    }
+    let worker = Worker {
+        win: watcher,
+        rt: runtime()?,
+        proxy: None,
+        forwarder: None,
+        pac,
+        active: None,
+        guard: s.game_guard_enabled,
+        tx,
+        cancel: cancel.clone(),
+        store,
+    };
+    thread::spawn(move || worker.run(rx));
+    Ok(Channel {
+        jobs,
+        events,
+        cancel,
+        _watcher: w,
+    })
+}

@@ -66,22 +66,53 @@ impl AsyncWrite for FirstFlight {
     }
 }
 async fn doh(addr: SocketAddr, q: &[u8], limit: Duration) -> io::Result<Vec<u8>> {
-    timeout(limit,async{
- let tcp=TcpStream::connect(addr).await?;tcp.set_nodelay(true)?;
- let name="mozilla.cloudflare-dns.com";
- let mut tls=connector().connect(ServerName::try_from(name).map_err(|_|invalid())?,FirstFlight(tcp,true)).await?;
- tls.write_all(format!("POST /dns-query HTTP/1.1\r\nHost: {name}\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",q.len()).as_bytes()).await?;
- tls.write_all(q).await?;tls.flush().await?;
- let mut r=BufReader::new(tls);let head=header(&mut r).await?;
- if !head.starts_with(b"HTTP/1.1 200 ")&&!head.starts_with(b"HTTP/1.0 200 "){return Err(invalid())}
- let mut out=Vec::new();
- match http::framing(&head,true)?{
- Body::Length(n) if n<=65535=>{out.resize(n as usize,0);r.read_exact(&mut out).await?;}
- Body::Chunked=>{loop{let (n,_)=chunk_size(&mut r).await?;if n==0{break}if n>65535-out.len() as u64{return Err(invalid())}let i=out.len();out.resize(i+n as usize,0);r.read_exact(&mut out[i..]).await?;if r.read_u16().await?!=0x0d0a{return Err(invalid())}}}
- Body::UntilClose=>{r.take(65536).read_to_end(&mut out).await?;}
- _=>return Err(invalid())
- }Ok(out)
- }).await?
+    let exchange = async {
+        let tcp = TcpStream::connect(addr).await?;
+        tcp.set_nodelay(true)?;
+        let name = "mozilla.cloudflare-dns.com";
+        let mut tls = connector()
+            .connect(
+                ServerName::try_from(name).map_err(|_| invalid())?,
+                FirstFlight(tcp, true),
+            )
+            .await?;
+        tls.write_all(format!("POST /dns-query HTTP/1.1\r\nHost: {name}\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",q.len()).as_bytes()).await?;
+        tls.write_all(q).await?;
+        tls.flush().await?;
+        let mut r = BufReader::new(tls);
+        let head = header(&mut r).await?;
+        if !head.starts_with(b"HTTP/1.1 200 ") && !head.starts_with(b"HTTP/1.0 200 ") {
+            return Err(invalid());
+        }
+        let mut out = Vec::new();
+        match http::framing(&head, true)? {
+            Body::Length(n) if n <= 65535 => {
+                out.resize(n as usize, 0);
+                r.read_exact(&mut out).await?;
+            }
+            Body::Chunked => loop {
+                let (n, _) = chunk_size(&mut r).await?;
+                if n == 0 {
+                    break;
+                }
+                if n > 65535 - out.len() as u64 {
+                    return Err(invalid());
+                }
+                let i = out.len();
+                out.resize(i + n as usize, 0);
+                r.read_exact(&mut out[i..]).await?;
+                if r.read_u16().await? != 0x0d0a {
+                    return Err(invalid());
+                }
+            },
+            Body::UntilClose => {
+                r.take(65536).read_to_end(&mut out).await?;
+            }
+            _ => return Err(invalid()),
+        }
+        Ok(out)
+    };
+    timeout(limit, exchange).await?
 }
 pub async fn wire(q: &[u8], limit: Duration) -> Option<Vec<u8>> {
     for ip in [[162, 159, 61, 4], [172, 64, 41, 4]] {
