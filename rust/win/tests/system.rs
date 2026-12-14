@@ -267,3 +267,30 @@ fn dry_description() {
     );
     assert!(Action::Recovery(true).explain().contains("ONSTART"));
 }
+
+#[test]
+fn watchdog_race() {
+    use std::sync::{Arc, Barrier, Mutex};
+    let mut f = admin();
+    let mut p = Pac::default();
+    p.start(&mut f, 51998).unwrap();
+    f.proxy.url.clear();
+    let state = Arc::new(Mutex::new((p, f)));
+    let gate = Arc::new(Barrier::new(2));
+    std::thread::scope(|s| {
+        let state2 = state.clone();
+        let gate2 = gate.clone();
+        s.spawn(move || {
+            let mut g = state2.lock().unwrap();
+            let (pac, backend) = &mut *g;
+            gate2.wait();
+            pac.tick(backend).unwrap();
+        });
+        gate.wait();
+        let mut g = state.lock().unwrap();
+        let (pac, backend) = &mut *g;
+        pac.stop(backend).unwrap();
+        assert!(backend.proxy.url.is_empty());
+        assert!(backend.proxy.once.is_empty());
+    });
+}

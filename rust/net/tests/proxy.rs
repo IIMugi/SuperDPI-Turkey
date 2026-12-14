@@ -237,3 +237,50 @@ async fn split_records() {
     timeout(Duration::from_secs(2), check).await.unwrap();
     p.stop().await
 }
+
+#[tokio::test]
+async fn fake_cert_not_learned() {
+    let store = Arc::new(Store::memory());
+    let p = Proxy::start(0, store.clone(), true, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = tunnel(p.addr.port(), srv.local_addr().unwrap().port()).await;
+    let mut hello = vec![22, 3, 1, 0, 0, 1, 0, 0, 0, 3, 3];
+    hello.extend([0; 32]);
+    hello.extend([0, 0, 2, 19, 1, 1, 0]);
+    let host = b"target.example";
+    let n = host.len() as u16;
+    for len in [n + 9, 0, n + 5, n + 3] {
+        hello.extend(len.to_be_bytes());
+    }
+    hello.push(0);
+    hello.extend(n.to_be_bytes());
+    hello.extend(host);
+    let len = hello.len() as u16;
+    hello[3..5].copy_from_slice(&(len - 5).to_be_bytes());
+    hello[7..9].copy_from_slice(&(len - 9).to_be_bytes());
+    let check = async {
+        c.write_all(&hello).await.unwrap();
+        let mut received = vec![0; hello.len()];
+        for attempt in 0..2 {
+            let (mut s, _) = srv.accept().await.unwrap();
+            s.read_exact(&mut received).await.unwrap();
+            assert_eq!(hello, received);
+            if attempt == 0 {
+                s.write_all(include_bytes!("../../core/tests/fake.bin"))
+                    .await
+                    .unwrap();
+            } else {
+                let reply = [22, 3, 3, 0, 5, 2, 0, 0, 1, 0];
+                s.write_all(&reply).await.unwrap();
+                let mut actual = [0; 10];
+                c.read_exact(&mut actual).await.unwrap();
+                assert_eq!(reply, actual);
+            }
+        }
+        assert_eq!(store.get("127.0.0.1"), Some(Strategy::Micro));
+    };
+    timeout(Duration::from_secs(3), check).await.unwrap();
+    p.stop().await;
+}
