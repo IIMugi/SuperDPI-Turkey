@@ -148,11 +148,7 @@ impl State {
                 .await
                 .map_err(|_| invalid())?;
             server.write_all(&http::rewrite(&head, alt)?).await?;
-            timeout(
-                ms(300000),
-                exchange(c, BufReader::new(server), req.body, req.head),
-            )
-            .await?
+            exchange(c, BufReader::new(server), req.body, req.head).await
         }
     }
 }

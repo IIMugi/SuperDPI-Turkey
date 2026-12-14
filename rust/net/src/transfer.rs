@@ -1,5 +1,16 @@
 use super::*;
 use tokio::io::AsyncBufRead;
+use tokio_util::io::{InspectReader, InspectWriter};
+
+async fn idle_timeout(mut last: tokio::sync::watch::Receiver<Instant>) {
+    loop {
+        let deadline = *last.borrow_and_update() + ms(300000);
+        tokio::time::sleep_until(deadline).await;
+        if !last.has_changed().unwrap_or(false) {
+            return;
+        }
+    }
+}
 async fn line<R: AsyncBufRead + Unpin>(r: &mut R, b: &mut Vec<u8>) -> io::Result<()> {
     let left = 65536usize.checked_sub(b.len()).ok_or_else(invalid)?;
     if r.take(left as u64).read_until(b'\n', b).await? == 0 || !b.ends_with(b"\r\n") {
@@ -96,10 +107,18 @@ pub async fn exchange(
 ) -> io::Result<()> {
     // Stream both directions so 100 Continue can unblock the request body.
     let upgraded = {
-        let (mut cr, mut cw) = io::split(&mut c);
-        let (mut sr, mut sw) = io::split(&mut s);
-        let mut cr = BufReader::new(&mut cr);
-        let mut sr = BufReader::new(&mut sr);
+        let (tick, last) = tokio::sync::watch::channel(Instant::now());
+        let activity = |bytes: &[u8]| {
+            if !bytes.is_empty() {
+                tick.send_replace(Instant::now());
+            }
+        };
+        let (cr, cw) = io::split(&mut c);
+        let (sr, sw) = io::split(&mut s);
+        let mut cr = BufReader::new(InspectReader::new(cr, activity));
+        let mut sr = BufReader::new(InspectReader::new(sr, activity));
+        let mut cw = InspectWriter::new(cw, activity);
+        let mut sw = InspectWriter::new(sw, activity);
         let request = body(&mut cr, &mut sw, mode);
         let response = async {
             loop {
@@ -122,8 +141,14 @@ pub async fn exchange(
                 return Ok(false);
             }
         };
-        tokio::pin!(response);
-        tokio::select! {r=&mut response=>r?,r=request=>{r?;response.await?}}
+        let transfer = async {
+            tokio::pin!(response);
+            tokio::select! {r=&mut response=>r,r=request=>{r?;response.await}}
+        };
+        tokio::select! {
+            result = transfer => result?,
+            _ = idle_timeout(last) => return Ok(()),
+        }
     };
     if upgraded {
         relay(c, s).await?
@@ -136,7 +161,7 @@ pub async fn relay<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite 
 ) -> io::Result<()> {
     let (ar, aw) = io::split(a);
     let (br, bw) = io::split(b);
-    let (tick, mut last) = tokio::sync::watch::channel(Instant::now());
+    let (tick, last) = tokio::sync::watch::channel(Instant::now());
     async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         mut r: R,
         mut w: W,
@@ -152,14 +177,8 @@ pub async fn relay<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite 
             w.write_all(&bytes[..n]).await?
         }
     }
-    let idle = async {
-        loop {
-            let deadline = *last.borrow_and_update() + ms(300000);
-            tokio::time::sleep_until(deadline).await;
-            if !last.has_changed().unwrap_or(false) {
-                break;
-            }
-        }
-    };
-    tokio::select! {_ = idle=>Ok(()), res=async{tokio::try_join!(pump(ar,bw,tick.clone()),pump(br,aw,tick))}=>res.map(|_|())}
+    tokio::select! {
+        _ = idle_timeout(last) => Ok(()),
+        res = async { tokio::try_join!(pump(ar,bw,tick.clone()),pump(br,aw,tick)) } => res.map(|_|()),
+    }
 }

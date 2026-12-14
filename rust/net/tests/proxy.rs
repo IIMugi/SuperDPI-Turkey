@@ -115,6 +115,61 @@ async fn closes_tunnels() {
     }
 }
 #[tokio::test]
+async fn http_idle_both_ways() {
+    async fn skip(seconds: u64) {
+        // Only pause between socket operations so real I/O cannot auto-advance time.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    }
+    async fn head(s: &mut TcpStream) {
+        let mut data = Vec::new();
+        while !data.ends_with(b"\r\n\r\n") {
+            data.push(s.read_u8().await.unwrap());
+        }
+    }
+    let (_dir, p) = proxy().await;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let mut client = call(
+        p.addr.port(),
+        format!("POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 2\r\n\r\n"),
+    )
+    .await;
+    let (mut origin, _) = server.accept().await.unwrap();
+    head(&mut origin).await;
+    for byte in b"ab" {
+        skip(180).await;
+        client.write_u8(*byte).await.unwrap();
+        assert_eq!(origin.read_u8().await.unwrap(), *byte);
+    }
+    origin
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")
+        .await
+        .unwrap();
+    head(&mut client).await;
+    for byte in b"cd" {
+        skip(180).await;
+        origin.write_u8(*byte).await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), *byte);
+    }
+    skip(299).await;
+    assert!(
+        timeout(Duration::from_millis(30), client.read_u8())
+            .await
+            .is_err()
+    );
+    skip(2).await;
+    assert_eq!(
+        timeout(Duration::from_secs(1), client.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    p.stop().await;
+}
+#[tokio::test]
 async fn http_one() {
     let (_d, p) = proxy().await;
     for keep in [true, false] {
