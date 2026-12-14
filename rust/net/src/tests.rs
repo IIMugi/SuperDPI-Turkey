@@ -115,3 +115,20 @@ fn privacy() {
         assert_eq!(classify(data), why)
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn slow_only() {
+    let (_d, s) = state();
+    let result = s
+        .learn("slow.example", |st, _| async move {
+            if st == Direct {
+                sleep(ms(1900)).await;
+                Ok(st)
+            } else {
+                Err("rst")
+            }
+        })
+        .await;
+    assert_eq!(result, Ok(Direct));
+    assert_eq!(s.store.get("slow.example"), Some(Direct));
+}

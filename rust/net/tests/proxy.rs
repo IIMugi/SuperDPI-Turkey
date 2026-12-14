@@ -212,3 +212,28 @@ async fn udp_failure() {
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     f.stop().await
 }
+
+#[tokio::test]
+async fn split_records() {
+    let (_dir, p) = proxy().await;
+    let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = tunnel(p.addr.port(), srv.local_addr().unwrap().port()).await;
+    let hello = [22, 3, 1, 0, 5, 1, 0, 0, 1, 0];
+    let answer = [22, 3, 3, 0, 5, 2, 0, 0, 1, 0];
+    let check = async {
+        c.write_u8(hello[0]).await.unwrap();
+        sleep(Duration::from_millis(15)).await;
+        c.write_all(&hello[1..]).await.unwrap();
+        let (mut s, _) = srv.accept().await.unwrap();
+        let mut received = [0; 10];
+        s.read_exact(&mut received).await.unwrap();
+        assert_eq!(hello, received);
+        s.write_all(&answer[..2]).await.unwrap();
+        sleep(Duration::from_millis(15)).await;
+        s.write_all(&answer[2..]).await.unwrap();
+        c.read_exact(&mut received).await.unwrap();
+        assert_eq!(answer, received);
+    };
+    timeout(Duration::from_secs(2), check).await.unwrap();
+    p.stop().await
+}

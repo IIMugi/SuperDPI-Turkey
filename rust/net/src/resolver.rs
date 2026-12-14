@@ -292,20 +292,45 @@ impl Forwarder {
             for sock in list {
                 let sock = Arc::new(sock);
                 let h = hub.clone();
-                listeners.spawn(async move{
- let mut jobs=JoinSet::new();let mut buf=vec![0;65535];
- loop{tokio::select!{
- Some(_)=jobs.join_next(),if !jobs.is_empty()=>(),
- res=sock.recv_from(&mut buf)=>{let Ok((n,peer))=res else{continue};if n<12||buf[2]&128!=0{continue}
- let q=buf[..n].to_vec();let s=sock.clone();let h=h.clone();
- if h.1.available_permits()==0||jobs.len()>=MAX_PENDING{let _=s.send_to(&dns::servfail(&q),peer).await;continue}
- jobs.spawn(async move{
- let Ok(_pending)=h.1.try_acquire()else{let _=s.send_to(&dns::servfail(&q),peer).await;return};
- let mut result=h.0.resolve(&q,async{let _work=h.2.acquire().await.ok()?;(h.3)(q.clone()).await},false).await.unwrap_or_else(||dns::servfail(&q));
- result[..2].copy_from_slice(&q[..2]);let _=s.send_to(&result,peer).await;
- });}
- }}
- });
+                listeners.spawn(async move {
+                    let mut jobs = JoinSet::new();
+                    let mut buf = vec![0; 65535];
+                    loop {
+                        let (n, peer) = tokio::select! {
+                            Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
+                            res = sock.recv_from(&mut buf) => match res {
+                                Ok(pair) => pair,
+                                Err(_) => continue,
+                            }
+                        };
+                        if n < 12 || buf[2] & 128 != 0 {
+                            continue;
+                        }
+                        let q = buf[..n].to_vec();
+                        let s = sock.clone();
+                        let h = h.clone();
+                        if h.1.available_permits() == 0 || jobs.len() >= MAX_PENDING {
+                            let _ = s.send_to(&dns::servfail(&q), peer).await;
+                            continue;
+                        }
+                        jobs.spawn(async move {
+                            let Ok(_pending) = h.1.try_acquire() else {
+                                let _ = s.send_to(&dns::servfail(&q), peer).await;
+                                return;
+                            };
+                            let work = async {
+                                let _work = h.2.acquire().await.ok()?;
+                                (h.3)(q.clone()).await
+                            };
+                            let mut result =
+                                h.0.resolve(&q, work, false)
+                                    .await
+                                    .unwrap_or_else(|| dns::servfail(&q));
+                            result[..2].copy_from_slice(&q[..2]);
+                            let _ = s.send_to(&result, peer).await;
+                        });
+                    }
+                });
             }
             token.cancelled().await;
             listeners.shutdown().await;

@@ -35,8 +35,19 @@ async fn race<T, F: Future<Output = io::Result<T>>>(
                 break;
             }
             tokio::select! {
-            x=attempts.next()=>match x{Some(Ok(s))=>return Ok(s),Some(Err(e))=>{last=match e.kind(){io::ErrorKind::ConnectionRefused=>"connect_refused",io::ErrorKind::ConnectionReset=>"connect_rst",_=>"connect_error"};if rest.len()>0{break}},None=>return Err(last)},
-            _=sleep(gap),if rest.len()>0=>break
+                x = attempts.next() => match x {
+                    Some(Ok(s)) => return Ok(s),
+                    Some(Err(e)) => {
+                        last = match e.kind() {
+                            io::ErrorKind::ConnectionRefused => "connect_refused",
+                            io::ErrorKind::ConnectionReset => "connect_rst",
+                            _ => "connect_error",
+                        };
+                        if rest.len() > 0 { break; }
+                    }
+                    None => return Err(last),
+                },
+                _ = sleep(gap), if rest.len() > 0 => break,
             }
         }
     }
@@ -48,7 +59,7 @@ impl State {
         port: u16,
         alt: bool,
         limit: Duration,
-    ) -> ResultOf<TcpStream> {
+    ) -> ResultOf<(TcpStream, u128)> {
         if local(h) && self.port == port {
             return Err("self_loop");
         }
@@ -67,6 +78,7 @@ impl State {
                 (self.log)(log_line(h, "doh_empty", begin.elapsed().as_millis()))
             }
         }
+        let started = Instant::now();
         timeout(limit, async {
             let gap = if ips.is_empty() {
                 let all: Vec<_> = tokio::net::lookup_host((h, port))
@@ -96,7 +108,7 @@ impl State {
             {
                 return Err("self_loop");
             }
-            Ok(s)
+            Ok((s, started.elapsed().as_millis()))
         })
         .await
         .map_err(|_| "connect_timeout")?
@@ -108,8 +120,8 @@ impl State {
         hello: &[u8],
         mode: Strategy,
         limit: Duration,
-    ) -> ResultOf<(TcpStream, Vec<u8>)> {
-        let mut stream = self.open(h, port, mode != Direct, CONNECT).await?;
+    ) -> ResultOf<(TcpStream, Vec<u8>, u128)> {
+        let (mut stream, tcp_ms) = self.open(h, port, mode != Direct, CONNECT).await?;
         let _ = stream.set_nodelay(true);
         let sent = timeout(ms(4500), async {
             for (i, part) in tls::parts(hello, mode).into_iter().enumerate() {
@@ -117,7 +129,9 @@ impl State {
                 if mode == Fast {
                     sleep(ms(4)).await
                 } else if mode == Micro && i % 2 == 1 && part.len() <= 2 {
-                    sleep(ms(1)).await
+                    // Windows timer resolution can add over 100 ms across fifty sleeps.
+                    // Keep TCP_NODELAY and yield after every other write.
+                    tokio::task::yield_now().await
                 }
             }
             Ok::<_, io::Error>(())
@@ -173,7 +187,7 @@ impl State {
                 "server_hello_timeout"
             }
         })??;
-        Ok((stream, data))
+        Ok((stream, data, tcp_ms))
     }
     pub async fn learn<T: Send + 'static, F: Future<Output = ResultOf<T>> + Send + 'static>(
         self: &Arc<Self>,
@@ -267,18 +281,38 @@ impl State {
             match timeout(ms(650), &mut direct).await {
                 Ok(Ok(v)) => return Ok((v, Direct, false)),
                 Ok(Err(_)) => micro.await,
-                Err(_) => tokio::select! {biased;
-                r=&mut direct=>match r{Ok(v)=>return Ok((v,Direct,false)),Err(_)=>micro.await},
-                r=&mut micro=>match r{
-                Ok(v)=>{
-                let store=self.store.clone();store.edit(|r|r.stage(host,Micro));let h=host.to_owned();let cancel=self.cancel.clone();let log=self.log.clone();let started=Instant::now();
-                self.background.spawn(async move{
-                tokio::select!{_=cancel.cancelled()=>store.edit(|r|r.discard(&h)),res=direct=>{
-                let st=if res.is_ok(){Direct}else{Micro};store.edit(|r|r.settle(&h,st));log(log_line(&h,if st==Direct{"DIRECT"}else{"MICRO_2B"},started.elapsed().as_millis()));
-                }}
-                });return Ok((v,Micro,true))},
-                Err(why)=>if let Ok(v)=direct.await{return Ok((v,Direct,false))}else{Err(why)}
-                }
+                Err(_) => tokio::select! {
+                    biased;
+                    res = &mut direct => match res {
+                        Ok(v) => return Ok((v,Direct,false)),
+                        Err(_) => micro.await,
+                    },
+                    res = &mut micro => match res {
+                        Ok(v) => {
+                            let store=self.store.clone();
+                            store.edit(|r|r.stage(host,Micro));
+                            let h=host.to_owned();
+                            let cancel=self.cancel.clone();
+                            let log=self.log.clone();
+                            let started=Instant::now();
+                            self.background.spawn(async move {
+                                tokio::select! {
+                                    _=cancel.cancelled()=>store.edit(|r|r.discard(&h)),
+                                    res=direct=>{
+                                        let st=if res.is_ok(){Direct}else{Micro};
+                                        store.edit(|r|r.settle(&h,st));
+                                        let reason=if st==Direct{"DIRECT"}else{"MICRO_2B"};
+                                        log(log_line(&h,reason,started.elapsed().as_millis()));
+                                    }
+                                }
+                            });
+                            return Ok((v,Micro,true))
+                        },
+                        Err(why)=>match direct.await {
+                            Ok(v)=>return Ok((v,Direct,false)),
+                            Err(_)=>Err(why),
+                        }
+                    }
                 },
             }
         };

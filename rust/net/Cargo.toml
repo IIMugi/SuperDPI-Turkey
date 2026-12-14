@@ -16,3 +16,6 @@ webpki-roots = "1"
 futures = "0.3"
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+live-tests = []

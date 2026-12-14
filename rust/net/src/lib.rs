@@ -100,23 +100,41 @@ impl State {
                 })
                 .await??;
                 let start = Instant::now();
+                data.shrink_to_fit();
                 let hello = Arc::new(data);
-                let result = self
-                    .learn(&h, |strategy, limit| {
-                        let state = self.clone();
-                        let name = h.clone();
-                        let hello = hello.clone();
-                        async move { state.attempt(&name, port, &hello, strategy, limit).await }
-                    })
-                    .await;
-                let (mut upstream, response) = result.map_err(|why| {
+                let establish = self.learn(&h, |strategy, limit| {
+                    let state = self.clone();
+                    let name = h.clone();
+                    let hello = hello.clone();
+                    async move { state.attempt(&name, port, &hello, strategy, limit).await }
+                });
+                tokio::pin!(establish);
+                // On a cold visit, overlap the optional resolution with DIRECT.
+                // Dropping the unused branch cancels DNS on a fast DIRECT win.
+                let result = if self.smart
+                    && self.store.get(&h).is_none()
+                    && self
+                        .failed
+                        .lock()
+                        .get(&h)
+                        .is_none_or(|t| *t <= Instant::now())
+                {
+                    tokio::select! {
+                        ready = &mut establish => ready,
+                        _ = self.resolver.ips(&h) => establish.await,
+                    }
+                } else {
+                    establish.await
+                };
+                let (mut upstream, response, tcp_ms) = result.map_err(|why| {
                     (self.log)(log_line(&h, why, start.elapsed().as_millis()));
                     invalid()
                 })?;
+                (self.log)(log_line(&h, "tcp_ready", tcp_ms));
                 c.write_all(&response).await?;
                 relay(&mut c, &mut upstream).await
             } else {
-                let mut server = self
+                let (mut server, _) = self
                     .open(&h, port, false, ms(5000))
                     .await
                     .map_err(|_| invalid())?;
@@ -125,7 +143,7 @@ impl State {
             }
         } else {
             let alt = self.store.get(&h) != Some(Direct);
-            let mut server = self
+            let (mut server, _) = self
                 .open(&h, port, alt, ms(5000))
                 .await
                 .map_err(|_| invalid())?;
@@ -152,10 +170,17 @@ impl Proxy {
         let task = tokio::spawn(async move {
             let mut jobs = JoinSet::new();
             loop {
-                tokio::select! {biased;
-                _=state.cancel.cancelled()=>break,
-                Some(_)=jobs.join_next(),if !jobs.is_empty()=>(),
-                res=listener.accept(),if jobs.len()<1024=>match res{Ok((stream,_))=>{let s=state.clone();jobs.spawn(async move{let _=s.client(stream).await;});},Err(_)=>sleep(ms(50)).await}
+                tokio::select! {
+                    biased;
+                    _ = state.cancel.cancelled() => break,
+                    Some(_) = jobs.join_next(), if !jobs.is_empty() => (),
+                    res = listener.accept(), if jobs.len() < 1024 => match res {
+                        Ok((stream, _)) => {
+                            let s = state.clone();
+                            jobs.spawn(async move { let _ = s.client(stream).await; });
+                        }
+                        Err(_) => sleep(ms(50)).await,
+                    }
                 }
             }
             drop(listener);
@@ -184,15 +209,37 @@ pub struct Probe {
 }
 pub async fn probe(host: String, proxy: Option<u16>, ip: Option<std::net::Ipv4Addr>) -> Probe {
     let start = Instant::now();
-    let code=timeout(ms(if proxy.is_some(){6500}else{3200}),async{
- if !valid(&host){return Err(invalid())}
- let tcp=if let Some(port)=proxy{let mut c=BufReader::new(TcpStream::connect(("127.0.0.1",port)).await?);c.write_all(format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes()).await?;
- if !header(&mut c).await?.starts_with(b"HTTP/1.1 200"){return Err(invalid())}c.into_inner()
- }else if let Some(ip)=ip{TcpStream::connect((ip,443)).await?}else{TcpStream::connect((host.as_str(),443)).await?};
- let mut tls=resolver::connector().connect(host.clone().try_into().map_err(|_|invalid())?,tcp).await?;
- tls.write_all(format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 SuperDPIProbe/1.0\r\nConnection: close\r\n\r\n").as_bytes()).await?;tls.flush().await?;
- let mut r=BufReader::new(tls);status(&header(&mut r).await?)
- }).await.ok().and_then(Result::ok);
+    let check = async {
+        if !valid(&host) {
+            return Err(invalid());
+        }
+        let tcp = if let Some(port) = proxy {
+            let mut c = BufReader::new(TcpStream::connect(("127.0.0.1", port)).await?);
+            c.write_all(
+                format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes(),
+            )
+            .await?;
+            if !header(&mut c).await?.starts_with(b"HTTP/1.1 200") {
+                return Err(invalid());
+            }
+            c.into_inner()
+        } else if let Some(ip) = ip {
+            TcpStream::connect((ip, 443)).await?
+        } else {
+            TcpStream::connect((host.as_str(), 443)).await?
+        };
+        let mut tls = resolver::connector()
+            .connect(host.clone().try_into().map_err(|_| invalid())?, tcp)
+            .await?;
+        tls.write_all(format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 SuperDPIProbe/1.0\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+        tls.flush().await?;
+        let mut r = BufReader::new(tls);
+        status(&header(&mut r).await?)
+    };
+    let code = timeout(ms(if proxy.is_some() { 6500 } else { 3200 }), check)
+        .await
+        .ok()
+        .and_then(Result::ok);
     Probe {
         host,
         elapsed: start.elapsed().as_millis(),
