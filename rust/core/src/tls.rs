@@ -67,9 +67,38 @@ fn matches(pattern: &str, h: &str) -> bool {
             suffix.contains('.') && h.split_once('.').is_some_and(|(_, tail)| tail == suffix)
         })
 }
+#[test]
+fn malformed_leaf_is_neutral() {
+    assert!(!bad_leaf(&[0x30, 3, 2], "target.example"));
+}
+#[test]
+fn nameless_leaf_is_neutral() {
+    // The TLS fixture's DER leaf starts after the handshake and length fields.
+    let mut der = include_bytes!("../tests/fake.bin")[57..].to_vec();
+    // Rename the SAN extension, leaving only the subject CN.
+    der[192 - 57] = 0x7f;
+    assert!(bad_leaf(&der, "target.example"));
+    assert!(!bad_leaf(&der, "other.example"));
+    // Change CN to organizationName without changing the DER lengths.
+    der[146 - 57] = 10;
+    let (_, leaf) = parse_x509_certificate(&der).unwrap();
+    assert!(leaf.subject_alternative_name().unwrap().is_none());
+    assert!(leaf.subject().iter_common_name().next().is_none());
+    assert!(!bad_leaf(&der, "target.example"));
+}
+#[test]
+fn self_issued_leaf_still_detected() {
+    let data = include_bytes!("../tests/fake.bin");
+    let mut der = data[57..].to_vec();
+    // Copy subject into issuer and adjust the certificate and TBS lengths.
+    der.splice(84 - 57..104 - 57, data[136..162].iter().copied());
+    der[2] += 6;
+    der[5] += 6;
+    assert!(bad_leaf(&der, "other.example"));
+}
 fn bad_leaf(der: &[u8], h: &str) -> bool {
     let Ok((_, c)) = parse_x509_certificate(der) else {
-        return true;
+        return false;
     };
     if c.issuer() == c.subject() {
         return true;
@@ -91,9 +120,12 @@ fn bad_leaf(der: &[u8], h: &str) -> bool {
             return !dns.any(|d| matches(d, h));
         }
     }
-    !c.subject()
+    let mut names = c
+        .subject()
         .iter_common_name()
-        .any(|n| n.as_str().is_ok_and(|d| matches(d, h)))
+        .filter_map(|n| n.as_str().ok())
+        .peekable();
+    names.peek().is_some() && !names.any(|d| matches(d, h))
 }
 pub fn fake(mut s: &[u8], host: &str) -> bool {
     if local(host) || host.parse::<std::net::IpAddr>().is_ok() {
