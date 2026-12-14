@@ -200,6 +200,9 @@ impl Routes {
     pub fn stage(&mut self, h: &str, s: Strategy) {
         self.pending.insert(clean(h), s);
     }
+    pub fn discard(&mut self, h: &str) {
+        self.pending.remove(&clean(h));
+    }
     pub fn settle(&mut self, h: &str, s: Strategy) {
         if self.pending.remove(&clean(h)).is_some() {
             self.record(h, s)
