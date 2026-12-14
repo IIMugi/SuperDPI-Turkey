@@ -142,11 +142,11 @@ pub async fn wire(q: &[u8], limit: Duration) -> Option<Vec<u8>> {
 }
 #[derive(Default)]
 struct Cache {
-    data: HashMap<Vec<u8>, (Vec<u8>, Instant)>,
+    data: HashMap<Vec<u8>, (Option<Vec<u8>>, Instant)>,
     order: VecDeque<Vec<u8>>,
 }
 impl Cache {
-    fn put(&mut self, k: Vec<u8>, raw: Vec<u8>, ttl: u32) {
+    fn put(&mut self, k: Vec<u8>, raw: Option<Vec<u8>>, ttl: u32) {
         self.order.retain(|x| x != &k);
         self.order.push_back(k.clone());
         self.data
@@ -157,7 +157,8 @@ impl Cache {
             self.data.remove(&key);
         }
     }
-    fn get(&mut self, k: &[u8]) -> Option<Vec<u8>> {
+    // A cached None suppresses a repeated proxy lookup after failure.
+    fn get(&mut self, k: &[u8]) -> Option<Option<Vec<u8>>> {
         let (raw, until) = self.data.get(k)?;
         if *until <= Instant::now() {
             return None;
@@ -178,13 +179,13 @@ impl Pool {
         &self,
         q: &[u8],
         job: F,
-        a: bool,
+        proxy: bool,
     ) -> Option<Vec<u8>> {
         let key = dns::key(q);
         let slot = {
             let mut m = self.active.lock();
             if let Some(v) = self.cache.lock().get(key) {
-                return Some(v);
+                return v;
             }
             if let Some(item) = m.get(key).and_then(|w| w.upgrade()) {
                 item
@@ -198,20 +199,16 @@ impl Pool {
             }
         };
         slot.get_or_init(|| async {
-            let raw = job.await?;
-            let (ttl, ips) = dns::answer(q, &raw)?;
-            if !a || !ips.is_empty() {
-                self.cache.lock().put(
-                    key.into(),
-                    raw.clone(),
-                    if a {
-                        ttl.clamp(60, 300)
-                    } else {
-                        ttl.clamp(30, 600)
-                    },
-                )
-            }
-            Some(raw)
+            let raw = job.await;
+            let answer = raw.as_deref().and_then(|bytes| dns::answer(q, bytes));
+            let (value, ttl) = match answer {
+                Some((ttl, _)) if !proxy => (raw, ttl.clamp(30, 600)),
+                Some((ttl, ips)) if !ips.is_empty() => (raw, ttl.clamp(60, 300)),
+                _ if proxy => (None, 3),
+                _ => return None,
+            };
+            self.cache.lock().put(key.into(), value.clone(), ttl);
+            value
         })
         .await
         .clone()
@@ -245,8 +242,14 @@ impl Resolver {
             .resolve(
                 &q,
                 async {
-                    let _permit = self.work.acquire().await.ok()?;
-                    wire(&q, ms(2800)).await
+                    let limit = ms(2800);
+                    timeout(limit, async {
+                        let _permit = self.work.acquire().await.ok()?;
+                        wire(&q, limit).await
+                    })
+                    .await
+                    .ok()
+                    .flatten()
                 },
                 true,
             )

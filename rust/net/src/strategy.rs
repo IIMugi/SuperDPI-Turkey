@@ -63,23 +63,23 @@ impl State {
         if local(h) && self.port == port {
             return Err("self_loop");
         }
-        let mut ips = vec![];
-        if alt && !local(h) {
-            let begin = Instant::now();
-            ips = self
-                .resolver
-                .ips(h)
-                .await
-                .into_iter()
-                .take(4)
-                .map(|ip| SocketAddr::new(ip.into(), port))
-                .collect();
-            if ips.is_empty() {
-                (self.log)(log_line(h, "doh_empty", begin.elapsed().as_millis()))
-            }
-        }
-        let started = Instant::now();
         timeout(limit, async {
+            let mut ips = vec![];
+            if alt && !local(h) {
+                let begin = Instant::now();
+                ips = self
+                    .resolver
+                    .ips(h)
+                    .await
+                    .into_iter()
+                    .take(4)
+                    .map(|ip| SocketAddr::new(ip.into(), port))
+                    .collect();
+                if ips.is_empty() {
+                    (self.log)(log_line(h, "doh_empty", begin.elapsed().as_millis()))
+                }
+            }
+            let started = Instant::now();
             let gap = if ips.is_empty() {
                 let all: Vec<_> = tokio::net::lookup_host((h, port))
                     .await

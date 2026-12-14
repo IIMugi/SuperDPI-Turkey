@@ -1,9 +1,69 @@
 use super::*;
+#[tokio::test(start_paused = true)]
+async fn stalled_resolution_budget() {
+    let state = State::new(1, Arc::new(Store::memory()), true, Arc::new(|_| {}));
+    let host = "stalled.example";
+    let query = dns::query(host).unwrap();
+    // Occupy the shared lookup with a fake upstream that never returns.
+    let fake = state
+        .resolver
+        .pool
+        .resolve(&query, std::future::pending(), true);
+    let start = Instant::now();
+    tokio::select! {
+        biased;
+        _ = fake => panic!("unexpected upstream reply"),
+        result = timeout(ms(8600), state.open(host, 443, true, CONNECT)) => {
+            eprintln!("open: {:?}, result: {result:?}", start.elapsed());
+            assert!(matches!(result, Ok(Err("connect_timeout"))));
+            assert_eq!(start.elapsed(), CONNECT);
+        }
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn short_failure_cache() {
+    let r = Resolver::default();
+    let _all = r.work.acquire_many(16).await.unwrap();
+    let host = "queued.example";
+    for expected in [2800, 0, 2800] {
+        let start = Instant::now();
+        let result = timeout(ms(8600), r.ips(host)).await;
+        eprintln!("resolution: {:?}", start.elapsed());
+        assert!(result.unwrap().is_empty());
+        assert_eq!(start.elapsed(), ms(expected));
+        if expected == 0 {
+            sleep(ms(3100)).await;
+        }
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn only_proxy_caches_errors() {
+    let q = dns::query("empty.example").unwrap();
+    for proxy in [true, false] {
+        let pool = Pool::default();
+        let mut calls = 0;
+        for _ in 0..2 {
+            assert!(
+                pool.resolve(
+                    &q,
+                    async {
+                        calls += 1;
+                        None
+                    },
+                    proxy
+                )
+                .await
+                .is_none()
+            );
+        }
+        assert_eq!(calls, if proxy { 1 } else { 2 });
+    }
+}
 #[test]
 fn bounded_cache() {
     let mut c = Cache::default();
     for i in 0..5000u32 {
-        c.put(i.to_be_bytes().to_vec(), vec![0; 32], 60)
+        c.put(i.to_be_bytes().to_vec(), Some(vec![0; 32]), 60)
     }
     assert_eq!(c.data.len(), 4096);
     assert_eq!(MAX_WORK, 32);
