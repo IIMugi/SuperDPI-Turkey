@@ -1,0 +1,73 @@
+[
+  [
+    [
+      "34984",
+      "superonline",
+      "turkcell"
+    ],
+    "Turkcell Superonline",
+    "Yüksek (Durum Bilgili DPI + Port 1253/DoH Filtresi)"
+  ],
+  [
+    [
+      "9121",
+      "turk telekom",
+      "ttnet",
+      "turktelekom"
+    ],
+    "Türk Telekom",
+    "Orta-Yüksek (SNI + Port 53 DNS Filtresi)"
+  ],
+  [
+    [
+      "12735",
+      "turknet",
+      "turk net"
+    ],
+    "TurkNet",
+    "Düşük (Çoğunlukla DNS Seviyesi Kısıtlama)"
+  ],
+  [
+    [
+      "29455",
+      "turksat",
+      "kablonet",
+      "uydunet"
+    ],
+    "Türksat Kablonet",
+    "Yüksek (SNI + Şeffaf DNS Yakalama)"
+  ],
+  [
+    [
+      "15924",
+      "vodafone"
+    ],
+    "Vodafone Net",
+    "Yüksek (Derin Paket İnceleme)"
+  ],
+  [
+    [
+      "16135",
+      "millenicom",
+      "doping"
+    ],
+    "Millenicom",
+    "Orta (Altyapıya Bağlı DPI)"
+  ],
+  [
+    [
+      "47331",
+      "comnet"
+    ],
+    "Comnet",
+    "Düşük-Orta"
+  ],
+  [
+    [
+      "20978",
+      "netspeed"
+    ],
+    "Netspeed",
+    "Orta (Türk Telekom VAE Altyapısı)"
+  ]
+]

@@ -21,3 +21,5 @@ config/auto_blocked_hosts.txt
 
 # Yerel çalışma notları
 tasks/
+
+rust/target/

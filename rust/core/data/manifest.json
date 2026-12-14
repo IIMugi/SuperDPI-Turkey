@@ -1,0 +1,26 @@
+{
+  "GOODBYEDPI_TAG": "release-0.2.3rc3-turkey",
+  "GOODBYEDPI_ZIP_URL": "https://github.com/cagritaskn/GoodbyeDPI-Turkey/releases/download/release-0.2.3rc3-turkey/goodbyedpi-0.2.3rc3-turkey.zip",
+  "GOODBYEDPI_ZIP_SHA256": "b1f93b2e9434d93c5321275c4a3d0a87f3b822c552eceabdbeb1610c879e1863",
+  "GOODBYEDPI_FILES": {
+    "x86_64/goodbyedpi.exe": "8d412b094bb9c137ff25ba9a794d1122ecc84bb776debff6c249723a13cc31cd",
+    "x86_64/WinDivert.dll": "6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e",
+    "x86_64/WinDivert64.sys": "e69b5ba3f0cd6cfb2983e442636e7f0b342b61b15264b0328317d4559c82cf50",
+    "x86/goodbyedpi.exe": "66e202c9fce9e769e2bc791b7fd6f56f21eab59f607f4ed0724e0c68c430dd1f",
+    "x86/WinDivert.dll": "625ffdd95bfabff32d0e8a95beabcd303c01c8bba73b90402d4e84d6e15dd8e5",
+    "x86/WinDivert32.sys": "29ca5ceb59c9c6993a349e82b1fd46078e6f8a302764153ab84fa22e382fcdca",
+    "x86/WinDivert64.sys": "e69b5ba3f0cd6cfb2983e442636e7f0b342b61b15264b0328317d4559c82cf50"
+  },
+  "ZAPRET_COMMIT": "caf11b2d799325453e7eb9faa7217f771a268bfb",
+  "ZAPRET_RAW_BASE": "https://raw.githubusercontent.com/bol-van/zapret-win-bundle/caf11b2d799325453e7eb9faa7217f771a268bfb/zapret-winws/",
+  "ZAPRET_FILES": {
+    "winws.exe": "2da71e80878dc270ac83f5893ecbb841f9752a57f1da8ff9325636b4346bc632",
+    "cygwin1.dll": "103104a52e5293ce418944725df19e2bf81ad9269b9a120d71d39028e821499b",
+    "WinDivert.dll": "16abd6a029e65557c6a309bea7b13bf81fff4e193567582e1cddbf6719f323e0",
+    "WinDivert64.sys": "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2",
+    "windivert.filter/windivert_part.discord_media.txt": "2f2deaf49ed68eb684258497134181753188f2b475161deb244488a53872b7c5",
+    "windivert.filter/windivert_part.stun.txt": "2a14f470b00cd9704003e0cade500086398f9222c858d9ae944bdeb89f520595",
+    "windivert.filter/windivert_part.quic_initial_ietf.txt": "f243ddc22758b9e04838211a3815e43fb3abe615e6be29e6a812ae4c72b392e0",
+    "files/quic_initial_www_google_com.bin": "f4589c57749f956bb30538197a521d7005f8b0a8723b4707e72405e51ddac50a"
+  }
+}

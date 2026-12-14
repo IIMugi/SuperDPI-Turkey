@@ -1,0 +1,271 @@
+[
+  {
+    "id": "smart_autopilot_proxy",
+    "name": "🧠 Akıllı Oto-Pilot (Sadece Engelli Siteleri Otomatik Bulur & Yöntem Seçer)",
+    "badge": "OTO-PİLOT",
+    "description": "HAYAL ETTİĞİN MOD! Instagram, YouTube, Google ve tüm normal sitelere HİÇ DOKUNMAZ (%100 ham hız). Açılmayan bir siteye girdiğinde engeli anında algılar, hangi yöntemle (Hızlı Bölme vs 2-Bayt Mikro) açıldığını kendi bulup hafızaya alır! Yönetici izni ve sürücü bile gerektirmez.",
+    "requires_admin": false,
+    "needs_clean_dns": false,
+    "uses_native_proxy": true,
+    "smart_autopilot": true,
+    "priority": 1,
+    "commands": []
+  },
+  {
+    "id": "smart_autopilot_plus_voice",
+    "name": "🧠 Akıllı Oto-Pilot Pro + Discord Ses UDP (Web Oto-Pilot + Çekirdek Ses)",
+    "badge": "OTO-PİLOT",
+    "description": "Web trafiğinde Akıllı Oto-Pilot (Instagram/normal sitelere sıfır müdahale, engelli sitede otomatik yöntem seçimi) çalışırken, arka planda Zapret YALNIZCA Discord ses paketlerini (UDP) açar!",
+    "requires_admin": true,
+    "needs_clean_dns": false,
+    "uses_native_proxy": true,
+    "smart_autopilot": true,
+    "priority": 2,
+    "commands": [
+      {
+        "executable": "engines/zapret/winws.exe",
+        "args": [
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.discord_media.txt",
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.stun.txt",
+          "--filter-l7=stun,discord",
+          "--dpi-desync=fake",
+          "--dpi-desync-repeats=2"
+        ],
+        "cwd": "engines/zapret"
+      }
+    ]
+  },
+  {
+    "id": "kernel_smart_autohostlist",
+    "name": "🛡️ Çekirdek Akıllı Oto-Liste (Zapret Auto-Hostlist — Instagram Korumalı)",
+    "badge": "HİBRİT",
+    "description": "Çekirdek seviyesinde çalışır ama Instagram, YouTube, Bankalar ve normal siteleri dışarıda tutar; sadece engelli listedeki veya bağlantı hatası veren yeni sitelere otomatik müdahale eder.",
+    "requires_admin": true,
+    "needs_clean_dns": true,
+    "uses_native_proxy": false,
+    "smart_autopilot": false,
+    "priority": 3,
+    "commands": [
+      {
+        "executable": "engines/zapret/winws.exe",
+        "args": [
+          "--wf-tcp=80,443",
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.discord_media.txt",
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.stun.txt",
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.quic_initial_ietf.txt",
+          "--filter-tcp=80",
+          "--hostlist-exclude=config/safe_direct_hosts.txt",
+          "--hostlist-auto=config/auto_blocked_hosts.txt",
+          "--hostlist-auto-fail-threshold=2",
+          "--hostlist-auto-retrans-threshold=2",
+          "--hostcase",
+          "--methodeol",
+          "--dpi-desync=multidisorder",
+          "--dpi-desync-split-pos=1,host+1,midsld",
+          "--new",
+          "--filter-tcp=443",
+          "--hostlist-exclude=config/safe_direct_hosts.txt",
+          "--hostlist-auto=config/auto_blocked_hosts.txt",
+          "--hostlist-auto-fail-threshold=2",
+          "--hostlist-auto-retrans-threshold=2",
+          "--dpi-desync=multidisorder",
+          "--dpi-desync-split-pos=1,sniext+1,host+1,sld+1,midsld,endsld-1",
+          "--new",
+          "--filter-l7=quic",
+          "--hostlist=config/auto_blocked_hosts.txt",
+          "--dpi-desync=fake",
+          "--dpi-desync-repeats=6",
+          "--dpi-desync-fake-quic=engines/zapret/files/quic_initial_www_google_com.bin",
+          "--new",
+          "--filter-l7=stun,discord",
+          "--dpi-desync=fake",
+          "--dpi-desync-repeats=2"
+        ],
+        "cwd": "engines/zapret"
+      }
+    ]
+  },
+  {
+    "id": "hybrid_universal_multidisorder",
+    "name": "Hibrit Evrensel Sıfır-Hata (Zapret 6-Parça Multidisorder — Sosyal Medya Hariç)",
+    "badge": "HİBRİT",
+    "description": "Instagram/YouTube hariç tüm trafiğe sahte paketsiz 6-parça ters SNI bölme ve Discord Ses/QUIC uygular.",
+    "requires_admin": true,
+    "needs_clean_dns": true,
+    "uses_native_proxy": false,
+    "smart_autopilot": false,
+    "priority": 4,
+    "commands": [
+      {
+        "executable": "engines/zapret/winws.exe",
+        "args": [
+          "--wf-tcp=80,443",
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.discord_media.txt",
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.stun.txt",
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.quic_initial_ietf.txt",
+          "--filter-tcp=80",
+          "--hostlist-exclude=config/safe_direct_hosts.txt",
+          "--hostcase",
+          "--methodeol",
+          "--dpi-desync=multidisorder",
+          "--dpi-desync-split-pos=1,host+1,midsld",
+          "--new",
+          "--filter-tcp=443",
+          "--hostlist-exclude=config/safe_direct_hosts.txt",
+          "--dpi-desync=multidisorder",
+          "--dpi-desync-split-pos=1,sniext+1,host+1,sld+1,midsld,endsld-1",
+          "--new",
+          "--filter-l7=quic",
+          "--hostlist-exclude=config/safe_direct_hosts.txt",
+          "--dpi-desync=fake",
+          "--dpi-desync-repeats=6",
+          "--dpi-desync-fake-quic=engines/zapret/files/quic_initial_www_google_com.bin",
+          "--new",
+          "--filter-l7=stun,discord",
+          "--dpi-desync=fake",
+          "--dpi-desync-repeats=2"
+        ],
+        "cwd": "engines/zapret"
+      }
+    ]
+  },
+  {
+    "id": "hybrid_dual_nativefrag",
+    "name": "Hibrit Çift Motor Evrensel (GoodbyeDPI Saf Ters-SNI + Zapret Ses/QUIC)",
+    "badge": "HİBRİT",
+    "description": "GoodbyeDPI saf ters-SNI parçalama (--native-frag --reverse-frag) + Port 443 DNSRedir ile Zapret UDP ses/QUIC motorunu aynı anda çalıştırır.",
+    "requires_admin": true,
+    "needs_clean_dns": false,
+    "uses_native_proxy": false,
+    "smart_autopilot": false,
+    "priority": 5,
+    "commands": [
+      {
+        "executable": "engines/goodbyedpi/x86_64/goodbyedpi.exe",
+        "args": [
+          "-f",
+          "2",
+          "-e",
+          "2",
+          "--native-frag",
+          "--reverse-frag",
+          "--frag-by-sni",
+          "--max-payload",
+          "1200",
+          "--dns-addr",
+          "208.67.222.222",
+          "--dns-port",
+          "443",
+          "--dnsv6-addr",
+          "2620:119:35::35",
+          "--dnsv6-port",
+          "443"
+        ],
+        "cwd": "engines/goodbyedpi/x86_64"
+      },
+      {
+        "executable": "engines/zapret/winws.exe",
+        "args": [
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.discord_media.txt",
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.stun.txt",
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.quic_initial_ietf.txt",
+          "--filter-l7=quic",
+          "--hostlist-exclude=config/safe_direct_hosts.txt",
+          "--dpi-desync=fake",
+          "--dpi-desync-repeats=6",
+          "--dpi-desync-fake-quic=engines/zapret/files/quic_initial_www_google_com.bin",
+          "--new",
+          "--filter-l7=stun,discord",
+          "--dpi-desync=fake",
+          "--dpi-desync-repeats=2"
+        ],
+        "cwd": "engines/zapret"
+      }
+    ]
+  },
+  {
+    "id": "zapret_universal_multisplit",
+    "name": "Zapret Evrensel Mikro-Bölme (6-Parça Multisplit — Sosyal Medya Hariç)",
+    "badge": "ZAPRET",
+    "description": "Instagram/YouTube gibi siteleri hariç tutarak 6 noktadan düz TCP parçalama uygular.",
+    "requires_admin": true,
+    "needs_clean_dns": true,
+    "uses_native_proxy": false,
+    "smart_autopilot": false,
+    "priority": 6,
+    "commands": [
+      {
+        "executable": "engines/zapret/winws.exe",
+        "args": [
+          "--wf-tcp=80,443",
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.discord_media.txt",
+          "--wf-raw-part=@engines/zapret/windivert.filter/windivert_part.stun.txt",
+          "--filter-tcp=80",
+          "--hostlist-exclude=config/safe_direct_hosts.txt",
+          "--hostcase",
+          "--dpi-desync=multisplit",
+          "--dpi-desync-split-pos=1,host+1,midsld",
+          "--new",
+          "--filter-tcp=443",
+          "--hostlist-exclude=config/safe_direct_hosts.txt",
+          "--dpi-desync=multisplit",
+          "--dpi-desync-split-pos=1,sniext+1,host+1,sld+1,midsld,endsld-1",
+          "--dpi-desync-split-seqovl=1",
+          "--new",
+          "--filter-l7=stun,discord",
+          "--dpi-desync=fake",
+          "--dpi-desync-repeats=2"
+        ],
+        "cwd": "engines/zapret"
+      }
+    ]
+  },
+  {
+    "id": "gdpi_so_nativefrag",
+    "name": "GoodbyeDPI Saf Ters-SNI (Sahte Paketsiz + Port 443 DNS)",
+    "badge": "GOODBYEDPI",
+    "description": "Sadece web siteleri için sıfır sahte paketli saf TCP ters parçalama + OpenDNS Port 443.",
+    "requires_admin": true,
+    "needs_clean_dns": false,
+    "uses_native_proxy": false,
+    "smart_autopilot": false,
+    "priority": 7,
+    "commands": [
+      {
+        "executable": "engines/goodbyedpi/x86_64/goodbyedpi.exe",
+        "args": [
+          "-f",
+          "2",
+          "-e",
+          "2",
+          "--native-frag",
+          "--reverse-frag",
+          "--frag-by-sni",
+          "--max-payload",
+          "1200",
+          "--dns-addr",
+          "208.67.222.222",
+          "--dns-port",
+          "443",
+          "--dnsv6-addr",
+          "2620:119:35::35",
+          "--dnsv6-port",
+          "443"
+        ],
+        "cwd": "engines/goodbyedpi/x86_64"
+      }
+    ]
+  },
+  {
+    "id": "native_anticheat_proxy",
+    "name": "Sürücüsüz Tüm-Trafik Modu (Her Siteyi 2-Bayt Parçalar)",
+    "badge": "SÜRÜCÜSÜZ",
+    "description": "Oto-pilot olmadan tüm siteleri doğrudan 2-bayt mikro parçalama ile açar.",
+    "requires_admin": false,
+    "needs_clean_dns": false,
+    "uses_native_proxy": true,
+    "smart_autopilot": false,
+    "priority": 8,
+    "commands": []
+  }
+]
