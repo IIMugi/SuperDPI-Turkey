@@ -55,6 +55,8 @@ proptest! {
         tls::fake(&blob,"x.example");
         dns::answer(&blob,&blob);
         http::parse(&blob,1).ok();
+        http::rewrite(&blob,false).ok();
+        http::framing(&blob,true).ok();
         if blob.len()>6 {
             blob[..6].copy_from_slice(&[22,3,1,0,128,1]);
             tls::sni(&blob);
@@ -325,6 +327,65 @@ fn malformed_store_is_not_overwritten() {
     assert!(s.flush().is_err());
     assert!(s.failed());
     assert_eq!(fs::read_to_string(path).unwrap(), "{");
+}
+#[test]
+fn http_opaque_values() {
+    let mut request = b"GET / HTTP/1.1\r\nHost: x.example\r\nCookie: k=".to_vec();
+    request.extend(0x80..=0xff);
+    let mut expected = request.clone();
+    request.extend(b"\r\nProxy-Authorization: \xff\r\n\r\n");
+    expected.extend(b"\r\nConnection: close\r\n\r\n");
+    assert!(http::parse(&request, 5).is_ok());
+    assert_eq!(http::rewrite(&request, false).unwrap(), expected);
+    let response=b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment;\r\n \tfilename=\"caf\xe9\"\r\nLocation: /\xff\r\nContent-Length: 5\r\n\r\n";
+    assert!(matches!(
+        http::framing(response, true),
+        Ok(http::Body::Length(5))
+    ));
+    assert_eq!(http::rewrite(response,false).unwrap(),b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"caf\xe9\"\r\nLocation: /\xff\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
+    for bad in ["X: a\r\n b", "X: a\nb", "X: a\0b", "Y z: v"] {
+        assert!(
+            http::parse(
+                format!("GET / HTTP/1.1\r\nHost: x.example\r\n{bad}\r\n\r\n").as_bytes(),
+                5
+            )
+            .is_err()
+        );
+    }
+}
+#[test]
+fn http_repeated_length() {
+    for start in ["POST / HTTP/1.1\r\nHost: x.example", "HTTP/1.1 200 OK"] {
+        for second in [
+            "3",
+            "3, 3",
+            "4",
+            "03",
+            "3,4",
+            "+3",
+            "",
+            "3\r\nTransfer-Encoding: chunked",
+        ] {
+            let h = format!("{start}\r\nContent-Length: 3\r\ncontent-length: {second}\r\n\r\n");
+            let ok = matches!(second, "3" | "3, 3");
+            assert_eq!(
+                matches!(
+                    http::framing(h.as_bytes(), start.starts_with("HTTP/")),
+                    Ok(http::Body::Length(3))
+                ),
+                ok
+            );
+            let out = http::rewrite(h.as_bytes(), false);
+            if ok {
+                assert_eq!(
+                    out.unwrap(),
+                    format!("{start}\r\nContent-Length: 3\r\nConnection: close\r\n\r\n").as_bytes()
+                );
+            } else {
+                assert!(out.is_err());
+            }
+        }
+    }
 }
 #[test]
 fn strict_http() {

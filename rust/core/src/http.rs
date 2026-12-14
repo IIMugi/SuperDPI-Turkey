@@ -1,4 +1,5 @@
 use crate::{clean, local, valid};
+use std::borrow::Cow;
 use std::io::{Error, ErrorKind, Result};
 pub fn invalid() -> Error {
     ErrorKind::InvalidData.into()
@@ -18,18 +19,35 @@ pub enum Body {
     Upgrade,
     UntilClose,
 }
-fn lines(v: &[u8]) -> Result<impl Iterator<Item = &str>> {
-    let h = std::str::from_utf8(v)
-        .map_err(|_| invalid())?
-        .strip_suffix("\r\n\r\n")
-        .ok_or_else(invalid)?;
-    if h.split("\r\n").any(|s| s.bytes().any(|b| b < 32 && b != 9)) {
+fn lines(v: &[u8], response: bool) -> Result<Vec<Cow<'_, [u8]>>> {
+    if !v.ends_with(b"\r\n\r\n") {
         return Err(invalid());
     }
-    Ok(h.split("\r\n"))
+    let mut lines: Vec<Cow<'_, [u8]>> = Vec::new();
+    for raw in v[..v.len() - 2].split_inclusive(|&b| b == b'\n') {
+        let line = raw.strip_suffix(b"\r\n").ok_or_else(invalid)?;
+        if line.is_empty() || line.iter().any(|&b| (b < 32 && b != 9) || b == 127) {
+            return Err(invalid());
+        }
+        if matches!(line[0], b' ' | b'\t') {
+            if !response || lines.len() < 2 {
+                return Err(invalid());
+            }
+            let prev = lines.last_mut().ok_or_else(invalid)?.to_mut();
+            prev.push(b' ');
+            prev.extend_from_slice(line.trim_ascii_start());
+        } else {
+            lines.push(Cow::Borrowed(line));
+        }
+    }
+    Ok(lines)
 }
-fn pair(s: &str) -> Result<(String, &str)> {
-    let (k, v) = s.split_once(':').ok_or_else(invalid)?;
+fn text(v: &[u8]) -> Result<&str> {
+    std::str::from_utf8(v).map_err(|_| invalid())
+}
+fn pair(s: &[u8]) -> Result<(String, &[u8])> {
+    let colon = s.iter().position(|&b| b == b':').ok_or_else(invalid)?;
+    let k = text(&s[..colon])?;
     if k.is_empty()
         || !k
             .bytes()
@@ -37,7 +55,7 @@ fn pair(s: &str) -> Result<(String, &str)> {
     {
         return Err(invalid());
     }
-    Ok((k.to_ascii_lowercase(), v.trim()))
+    Ok((k.to_ascii_lowercase(), s[colon + 1..].trim_ascii()))
 }
 fn authority(s: &str, default: u16) -> Result<(String, u16)> {
     let (h, p) = if s.ends_with(']') || !s.contains(':') {
@@ -53,18 +71,25 @@ fn authority(s: &str, default: u16) -> Result<(String, u16)> {
     Ok((h, p))
 }
 pub fn framing(v: &[u8], response: bool) -> Result<Body> {
+    body(&lines(v, response)?, response)
+}
+fn body(lines: &[Cow<'_, [u8]>], response: bool) -> Result<Body> {
     let (mut len, mut chunk, mut upgrade, mut conn) = (None, false, false, false);
-    for l in lines(v)?.skip(1) {
+    for l in lines.iter().skip(1) {
         let (k, s) = pair(l)?;
         match k.as_str() {
             "content-length" => {
-                if len.is_some() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(invalid());
+                for value in s.split(|&b| b == b',').map(<[u8]>::trim_ascii) {
+                    if value.is_empty()
+                        || !value.iter().all(u8::is_ascii_digit)
+                        || len.replace(value).is_some_and(|old| old != value)
+                    {
+                        return Err(invalid());
+                    }
                 }
-                len = Some(s.parse().map_err(|_| invalid())?)
             }
             "transfer-encoding" => {
-                if chunk || !s.eq_ignore_ascii_case("chunked") {
+                if chunk || !s.eq_ignore_ascii_case(b"chunked") {
                     return Err(invalid());
                 }
                 chunk = true
@@ -72,8 +97,8 @@ pub fn framing(v: &[u8], response: bool) -> Result<Body> {
             "upgrade" => upgrade = true,
             "connection" => {
                 conn = s
-                    .split(',')
-                    .any(|x| x.trim().eq_ignore_ascii_case("upgrade"))
+                    .split(|&b| b == b',')
+                    .any(|x| x.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
             }
             _ => (),
         }
@@ -86,7 +111,7 @@ pub fn framing(v: &[u8], response: bool) -> Result<Body> {
     } else if chunk {
         Body::Chunked
     } else if let Some(n) = len {
-        Body::Length(n)
+        Body::Length(text(n)?.parse().map_err(|_| invalid())?)
     } else if response {
         Body::UntilClose
     } else {
@@ -94,8 +119,9 @@ pub fn framing(v: &[u8], response: bool) -> Result<Body> {
     })
 }
 pub fn parse(v: &[u8], listen: u16) -> Result<Request> {
-    let mut iter = lines(v)?;
-    let mut first = iter.next().ok_or_else(invalid)?.split(' ');
+    let lines = lines(v, false)?;
+    let mut iter = lines.iter();
+    let mut first = text(iter.next().ok_or_else(invalid)?)?.split(' ');
     let method = first.next().ok_or_else(invalid)?;
     let target = first.next().ok_or_else(invalid)?;
     if !matches!(first.next(), Some("HTTP/1.1" | "HTTP/1.0")) || first.next().is_some() {
@@ -105,7 +131,7 @@ pub fn parse(v: &[u8], listen: u16) -> Result<Request> {
     let mut hdr = None;
     for line in iter {
         let (k, x) = pair(line)?;
-        if k == "host" && hdr.replace(x).is_some() {
+        if k == "host" && hdr.replace(text(x)?).is_some() {
             return Err(invalid());
         }
     }
@@ -128,35 +154,56 @@ pub fn parse(v: &[u8], listen: u16) -> Result<Request> {
         port,
         pac,
         connect,
-        body: framing(v, false)?,
+        body: body(&lines, false)?,
         head: method == "HEAD",
     })
 }
 pub fn rewrite(v: &[u8], obfuscate: bool) -> Result<Vec<u8>> {
-    let mut iter = lines(v)?;
-    let first = iter.next().ok_or_else(invalid)?;
-    let upgrade = framing(v, false)? == Body::Upgrade;
-    let mut out = format!("{first}\r\n");
-    for line in iter {
-        let (k, _) = pair(line)?;
+    rewrite_with_body(v, obfuscate).map(|(_, head)| head)
+}
+pub fn rewrite_with_body(v: &[u8], obfuscate: bool) -> Result<(Body, Vec<u8>)> {
+    let response = v.starts_with(b"HTTP/");
+    let lines = lines(v, response)?;
+    let mode = body(&lines, response)?;
+    let (first, fields) = lines.split_first().ok_or_else(invalid)?;
+    let close = mode != Body::Upgrade && !(response && first.get(9) == Some(&b'1'));
+    let mut out = Vec::with_capacity(v.len() + 20);
+    out.extend_from_slice(first);
+    out.extend_from_slice(b"\r\n");
+    let mut sent_length = false;
+    for line in fields {
+        let (k, value) = pair(line)?;
         if matches!(
             k.as_str(),
             "proxy-authorization" | "proxy-authenticate" | "proxy-connection" | "keep-alive"
-        ) || (!upgrade && matches!(k.as_str(), "connection" | "upgrade"))
+        ) || (close && matches!(k.as_str(), "connection" | "upgrade"))
         {
             continue;
         }
-        if k == "host" && obfuscate {
-            out.push_str("hoSt");
-            out.push_str(&line[4..])
-        } else {
-            out.push_str(line)
+        if k == "content-length" {
+            if sent_length {
+                continue;
+            }
+            sent_length = true;
+            if value.contains(&b',') {
+                let Body::Length(n) = mode else {
+                    return Err(invalid());
+                };
+                out.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes());
+                continue;
+            }
         }
-        out.push_str("\r\n")
+        if k == "host" && obfuscate {
+            out.extend_from_slice(b"hoSt");
+            out.extend_from_slice(&line[4..])
+        } else {
+            out.extend_from_slice(line)
+        }
+        out.extend_from_slice(b"\r\n")
     }
-    if !upgrade {
-        out.push_str("Connection: close\r\n")
+    if close {
+        out.extend_from_slice(b"Connection: close\r\n")
     }
-    out.push_str("\r\n");
-    Ok(out.into_bytes())
+    out.extend_from_slice(b"\r\n");
+    Ok((mode, out))
 }

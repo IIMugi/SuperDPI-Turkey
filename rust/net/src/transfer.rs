@@ -124,6 +124,7 @@ pub async fn exchange(
             loop {
                 let h = header(&mut sr).await?;
                 let code = status(&h)?;
+                let (response_body, h) = http::rewrite_with_body(&h, false)?;
                 if code == 101 && mode == Body::Upgrade {
                     cw.write_all(&h).await?;
                     cw.write_all(sr.buffer()).await?;
@@ -133,10 +134,9 @@ pub async fn exchange(
                     cw.write_all(&h).await?;
                     continue;
                 }
-                let mode = http::framing(&h, true)?;
-                cw.write_all(&http::rewrite(&h, false)?).await?;
+                cw.write_all(&h).await?;
                 if !head && !matches!(code, 204 | 304) {
-                    body(&mut sr, &mut cw, mode).await?
+                    body(&mut sr, &mut cw, response_body).await?
                 }
                 return Ok(false);
             }
