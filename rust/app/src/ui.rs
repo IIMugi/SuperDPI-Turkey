@@ -113,6 +113,10 @@ fn tray(ctx: &egui::Context) -> Result<(TrayIcon, mpsc::Receiver<usize>)> {
 fn card(c: C) -> Frame {
     Frame::new().fill(c).corner_radius(10.).inner_margin(12)
 }
+fn profile_title(name: &str) -> &str {
+    name.trim_start_matches(['🧠', '🛡', '\u{fe0f}'])
+        .trim_start()
+}
 fn btn(ui: &mut Ui, label: &str, color: C, w: f32, h: f32) -> bool {
     ui.add_sized(
         [w, h],
@@ -275,7 +279,7 @@ impl App {
                 let text = if self.scan {
                     "Strateji Taranıyor...".into()
                 } else if let Some(id) = &self.active {
-                    format!("AKTİF ({})", profile(id).name)
+                    format!("AKTİF ({})", profile_title(&profile(id).name))
                 } else {
                     "Devre Dışı".into()
                 };
@@ -315,17 +319,22 @@ impl App {
             let running = self.active.is_some();
             let p = profile(self.active.as_ref().unwrap_or(&self.s.active_profile_id));
             let (label, color) = if self.scan {
-                ("● TARANIYOR...", CYAN)
+                ("TARANIYOR...", CYAN)
             } else if running {
-                ("● AKTİF — KORUMA AÇIK", GREEN)
+                ("AKTİF — KORUMA AÇIK", GREEN)
             } else {
-                ("● DEVRE DIŞI", MUTED)
+                ("DEVRE DIŞI", MUTED)
             };
             ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(9., 9.), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4., color);
                 ui.label(Text::new(label).color(color).strong().size(15.));
                 ui.add_sized(
                     [ui.available_width() - 260., 20.],
-                    egui::Label::new(Text::new(format!("Mod: {}", p.name)).size(12.)).truncate(),
+                    egui::Label::new(
+                        Text::new(format!("Mod: {}", profile_title(&p.name))).size(12.),
+                    )
+                    .truncate(),
                 );
                 ui.label(Text::new(&self.s.last_scan_summary).color(CYAN).size(12.));
             });
@@ -522,7 +531,7 @@ impl App {
                         );
                         ui.vertical(|ui| {
                             ui.set_width(ui.available_width() - 94.);
-                            ui.strong(&p.name);
+                            ui.strong(profile_title(&p.name));
                             muted(ui, &p.description);
                             if let Some(s) = self.s.profile_scores.get(&p.id) {
                                 ui.colored_label(CYAN, s);
@@ -820,6 +829,21 @@ impl App {
             });
     }
 }
+fn setup_fonts(ctx: &egui::Context) {
+    let Some(windows) = std::env::var_os("WINDIR") else {
+        return;
+    };
+    if let Ok(b) = fs::read(PathBuf::from(windows).join(r"Fonts\segoeui.ttf")) {
+        let mut f = egui::FontDefinitions::default();
+        f.font_data
+            .insert("Segoe".into(), egui::FontData::from_owned(b).into());
+        f.families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "Segoe".into());
+        ctx.set_fonts(f)
+    }
+}
 pub fn run(root: PathBuf, minimize: bool, auto: bool) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -838,16 +862,7 @@ pub fn run(root: PathBuf, minimize: bool, auto: bool) -> Result<()> {
         Box::new(move |cc| {
             let ctx = &cc.egui_ctx;
             ctx.set_visuals(egui::Visuals::dark());
-            if let Ok(b) = fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-                let mut f = egui::FontDefinitions::default();
-                f.font_data
-                    .insert("Segoe".into(), egui::FontData::from_owned(b).into());
-                f.families
-                    .entry(egui::FontFamily::Proportional)
-                    .or_default()
-                    .insert(0, "Segoe".into());
-                ctx.set_fonts(f)
-            }
+            setup_fonts(ctx);
             let dir = root.join("config");
             let file = dir.join("settings.json");
             let s = Settings::parse(&fs::read_to_string(&file).unwrap_or_default());
@@ -898,8 +913,42 @@ pub fn run(root: PathBuf, minimize: bool, auto: bool) -> Result<()> {
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+fn check_glyphs(ctx: &egui::Context, shape: &egui::Shape) -> Result<()> {
+    match shape {
+        egui::Shape::Vec(shapes) => {
+            for child in shapes {
+                check_glyphs(ctx, child)?;
+            }
+        }
+        egui::Shape::Text(text) => {
+            let job = &text.galley.job;
+            for section in &job.sections {
+                for c in job.text[section.byte_range.clone()]
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                {
+                    ensure!(
+                        ctx.fonts(|fonts| fonts.has_glyph(&section.format.font_id, c)),
+                        "Eksik glif U+{:04X}",
+                        c as u32
+                    );
+                }
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
 pub fn check_layout() -> Result<()> {
     let ctx = egui::Context::default();
+    setup_fonts(&ctx);
+    check_tabs(&ctx)
+}
+#[test]
+fn embedded_glyphs() {
+    check_tabs(&egui::Context::default()).unwrap()
+}
+fn check_tabs(ctx: &egui::Context) -> Result<()> {
     let (jobs, _rx) = mpsc::channel();
     let (_tx, events) = mpsc::channel();
     let bus = Channel {
@@ -940,6 +989,8 @@ pub fn check_layout() -> Result<()> {
     };
     for tab in 0..TABS.len() {
         app.tab = tab;
+        app.active = (tab == 1).then(|| profiles()[2].id.clone());
+        app.scan = tab == 2;
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -949,6 +1000,18 @@ pub fn check_layout() -> Result<()> {
         };
         let output = ctx.run(input, |ctx| app.render(ctx));
         ensure!(output.shapes.len() > 10, "Sekme çizilemedi");
+        for item in &output.shapes {
+            check_glyphs(ctx, &item.shape)?;
+        }
+    }
+    for profile in profiles() {
+        ensure!(
+            ctx.fonts(|f| f.has_glyphs(
+                &egui::FontId::proportional(12.),
+                profile_title(&profile.name)
+            )),
+            "Profil adında eksik glif"
+        );
     }
     Ok(())
 }

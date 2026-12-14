@@ -93,7 +93,7 @@ fn live_isp() {
 }
 
 #[test]
-fn five_tabs() {
+fn five_tabs_with_glyphs() {
     ui::check_layout().unwrap();
 }
 
