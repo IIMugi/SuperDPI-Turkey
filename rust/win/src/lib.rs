@@ -293,13 +293,7 @@ impl Machine for Windows {
             }
             Action::Recovery(false) => remove_task(DNS_TASK)?,
             Action::Apply(v6) => apply_dns(&self.backup(), v6)?,
-            Action::Restore => {
-                let text = fs::read_to_string(self.backup())?;
-                ensure!(
-                    ps(&restore_script(&text)?)? == "RESTORED",
-                    "DNS geri alınamadı"
-                );
-            }
+            Action::Restore => return restore_dns(&self.backup()),
             Action::StartupTask(true) => {
                 ensure!(self.protected() && admin(), "Korunan klasör gerekli");
                 task(&[

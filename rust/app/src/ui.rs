@@ -144,6 +144,7 @@ struct App {
     scan: bool,
     busy: bool,
     closed: bool,
+    close_after: Option<Instant>,
     isp: String,
     message: String,
     save_error: bool,
@@ -256,10 +257,14 @@ impl App {
                     self.busy = false;
                     self.scan = false;
                 }
-                Event::Closed => {
-                    self.closed = true;
-                    ctx.send_viewport_cmd(View::Close)
+                Event::ExitWarning(s) => {
+                    self.busy = false;
+                    self.message = s;
+                    self.close_after = Some(Instant::now() + Duration::from_secs(4));
+                    self.minimize = false;
+                    show(ctx);
                 }
+                Event::Closed => self.closed = true,
             }
         }
         let state = (self.active.is_some(), self.scan);
@@ -758,6 +763,10 @@ impl eframe::App for App {
 impl App {
     fn render(&mut self, ctx: &egui::Context) {
         self.drain(ctx);
+        if self.closed && self.close_after.is_none_or(|t| Instant::now() >= t) {
+            ctx.send_viewport_cmd(View::Close);
+            return;
+        }
         if self.minimize {
             self.minimize = false;
             if self.tray.is_some() {
@@ -776,6 +785,9 @@ impl App {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(16))
             .show(ctx, |ui| {
+                if self.closed {
+                    ui.disable();
+                }
                 ui.spacing_mut().item_spacing = egui::vec2(8., 8.);
                 self.header(ui);
                 ui.add_space(5.);
@@ -863,6 +875,7 @@ pub fn run(root: PathBuf, minimize: bool, auto: bool) -> Result<()> {
                 scan: false,
                 busy: false,
                 closed: false,
+                close_after: None,
                 isp,
                 message: String::new(),
                 save_error,
@@ -911,6 +924,7 @@ pub fn check_layout() -> Result<()> {
         scan: false,
         busy: false,
         closed: false,
+        close_after: None,
         isp: "Çevrimdışı".into(),
         message: String::new(),
         save_error: false,

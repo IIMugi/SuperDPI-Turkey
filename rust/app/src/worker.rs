@@ -39,6 +39,7 @@ pub enum Event {
     Score(usize, String),
     Winner(Choice),
     Ready,
+    ExitWarning(String),
     Closed,
 }
 pub struct Choice {
@@ -134,13 +135,13 @@ impl Worker {
         self.active = None;
         result
     }
-    fn restore(&mut self) -> Result<()> {
+    fn restore(&mut self) -> Result<String> {
         let saved = self.win.backup().try_exists()?;
-        win::recover(&mut self.win, saved)?;
+        let report = win::recover(&mut self.win, saved)?;
         if let Some(f) = self.forwarder.take() {
             self.rt.block_on(f.stop())
         }
-        Ok(())
+        Ok(report)
     }
     fn apply(&mut self) -> Result<()> {
         if self.forwarder.is_some() {
@@ -289,8 +290,10 @@ impl Worker {
                 self.send(Event::Message("Yerel DoH Kalkanı aktif.".into()))
             }
             Job::Restore => {
-                self.restore()?;
-                self.send(Event::Message("DNS ayarları geri alındı.".into()))
+                let report = self.restore()?;
+                self.send(Event::Message(format!(
+                    "DNS ayarları geri alındı. {report}"
+                )))
             }
             Job::Startup(want, high) => {
                 let safe = self.win.protected();
@@ -315,15 +318,28 @@ impl Worker {
             }
             Job::Guard(v) => self.guard = v,
             Job::Quit | Job::Elevate => {
-                self.stop()?;
+                let mut warnings = Vec::new();
+                if self.stop().is_err() {
+                    warnings.push("Proxy ayarlarını kontrol edin.".to_owned());
+                }
                 if self.forwarder.is_some() || win::admin() {
-                    self.restore()?
+                    match self.restore() {
+                        Ok(s) if !s.is_empty() => warnings.push(s),
+                        Err(e) => warnings.push(format!("DNS geri alınamadı. Yedek korundu. {e}")),
+                        _ => (),
+                    }
+                    if let Some(f) = self.forwarder.take() {
+                        self.rt.block_on(f.stop())
+                    }
                 }
                 if self.store.flush().is_err() {
-                    self.send(Event::Message("Öğrenilen kurallar kaydedilemedi.".into()));
+                    warnings.push("Öğrenilen kurallar kaydedilemedi.".into());
                 }
-                if matches!(j, Job::Elevate) {
-                    self.win.perform(Action::Elevate)?;
+                if matches!(j, Job::Elevate) && self.win.perform(Action::Elevate).is_err() {
+                    warnings.push("Yönetici olarak başlatılamadı.".into());
+                }
+                if !warnings.is_empty() {
+                    self.send(Event::ExitWarning(warnings.join(" ")));
                 }
                 self.send(Event::Closed);
             }
@@ -361,10 +377,14 @@ impl Worker {
                 ))
             }
         }
-        if self.win.backup().exists() && self.restore().is_err() {
-            self.send(Event::Message(
-                "DNS yedeği korunuyor. Yönetici olarak geri yükleyin.".into(),
-            ))
+        if self.win.backup().exists() {
+            match self.restore() {
+                Ok(s) if !s.is_empty() => self.send(Event::Message(s)),
+                Err(e) => self.send(Event::Message(format!(
+                    "DNS yedeği korunuyor. Yönetici olarak geri yükleyin. {e}"
+                ))),
+                _ => (),
+            }
         }
         let mut health = Instant::now();
         let mut tick = Instant::now();
@@ -410,6 +430,35 @@ impl Worker {
     }
 }
 pub const ISP_URL: &str = "https://ipinfo.io/json";
+#[test]
+fn quit_after_restore_error() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("config")).unwrap();
+    let win = Windows::new(root.path().into());
+    let backup = win.backup();
+    std::fs::write(&backup, "invalid").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let rt = runtime().unwrap();
+    let f = rt.block_on(Forwarder::start(0)).unwrap();
+    let port = f.port;
+    let mut w = Worker {
+        win,
+        rt,
+        proxy: None,
+        forwarder: Some(f),
+        pac: Arc::default(),
+        active: None,
+        guard: false,
+        store: Arc::new(Store::memory()),
+        tx,
+        cancel: Arc::default(),
+    };
+    w.dispatch(Job::Quit).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Event::ExitWarning(s)) if s.contains("DNS")));
+    assert!(matches!(rx.try_recv(), Ok(Event::Closed)));
+    assert!(backup.exists());
+    assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok());
+}
 pub(crate) fn detect() -> Option<String> {
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
