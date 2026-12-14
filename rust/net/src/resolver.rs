@@ -22,6 +22,10 @@ const MAX_PENDING: usize = 512;
 pub(crate) fn connector() -> TlsConnector {
     static CLIENT: std::sync::LazyLock<TlsConnector> = std::sync::LazyLock::new(|| {
         let root = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[allow(
+            deprecated,
+            reason = "Explicit ring backend for MSVC without CMake. This backend only offers classical key agreement."
+        )]
         let config = ClientConfig::builder_with_provider(Arc::new(
             tokio_rustls::rustls::crypto::ring::default_provider(),
         ))
