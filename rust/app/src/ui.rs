@@ -341,7 +341,7 @@ impl App {
                 ui.label(Text::new(&self.s.last_scan_summary).color(CYAN).size(12.));
             });
             ui.add(
-                egui::ProgressBar::new(self.progress as f32 / 8.)
+                egui::ProgressBar::new(self.progress as f32 / profiles().len() as f32)
                     .fill(PINK)
                     .desired_height(6.),
             );
@@ -391,7 +391,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(if self.scan {
-                    format!("Test ediliyor ({}/8)", self.progress)
+                    format!("Test ediliyor ({}/{})", self.progress, profiles().len())
                 } else {
                     "İşlem sürüyor…".into()
                 });

@@ -76,15 +76,21 @@ pub fn repair(root: &Path) -> Result<()> {
 /// WinDivert stays loaded after winws exits and anti-cheat software may object to it.
 /// Another program's copy of the driver is left alone.
 pub(crate) fn unload_driver(root: &Path) {
-    let loaded = cmd("sc.exe", &["qc", "WinDivert"], 5).is_ok_and(|s| uses_driver(&s, root));
-    if loaded {
+    if uses_driver(&service_image("WinDivert"), root) {
         let _ = cmd("sc.exe", &["stop", "WinDivert"], 10);
     }
 }
-fn uses_driver(config: &str, root: &Path) -> bool {
-    let ours = root.join(FOLDER).join("WinDivert64.sys");
-    let ours = ours.to_string_lossy().replace('/', "\\").to_lowercase();
-    config.to_lowercase().contains(&ours)
+/// Read from the registry because sc.exe prints Turkish letters in the OEM code page.
+fn service_image(name: &str) -> String {
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(format!(r"SYSTEM\CurrentControlSet\Services\{name}"))
+        .and_then(|k| k.get_value("ImagePath"))
+        .unwrap_or_default()
+}
+fn uses_driver(image: &str, root: &Path) -> bool {
+    let ours = root.join(FOLDER).join("WinDivert64.sys").canonicalize();
+    let loaded = Path::new(image.trim_start_matches(r"\??\")).canonicalize();
+    matches!((ours, loaded), (Ok(a), Ok(b)) if a == b)
 }
 fn noninteractive(cmd: &mut Command) {
     cmd.creation_flags(0x08000000)
@@ -99,10 +105,7 @@ impl Windows {
         ensure!(p.id == id && p.requires_admin);
         let root = self.root.clone();
         superdpi_core::seed(&root.join("config"))?;
-        if !root.join(WINWS).exists() {
-            repair(&root)?
-        }
-        check(&root)?;
+        repair(&root)?;
         for spec in &p.commands {
             ensure!(spec.executable == WINWS);
             let mut cmd = Command::new(root.join(&spec.executable));
@@ -149,8 +152,27 @@ fn stderr_does_not_block() {
 }
 #[test]
 fn only_our_driver() {
-    let config = |p: &str| format!("BINARY_PATH_NAME   : \\??\\{p}\r\n");
-    let ours = config(r"C:\SUPERDPI\engines\zapret\WinDivert64.sys");
-    assert!(uses_driver(&ours, Path::new(r"C:\SuperDPI")));
-    assert!(!uses_driver(&ours, Path::new(r"C:\Other")));
+    let temp = tempfile::tempdir().unwrap();
+    let install = |name: &str| {
+        let root = temp.path().join(name);
+        fs::create_dir_all(root.join(FOLDER)).unwrap();
+        for file in ["WinDivert64.sys", "WinDivert64.sys.old"] {
+            fs::write(root.join(FOLDER).join(file), b"").unwrap();
+        }
+        root
+    };
+    let (ours, other) = (install("İndirilenler Çağrı"), install("Other"));
+    let image = |root: &Path, file: &str| format!(r"\??\{}\engines\zapret\{file}", root.display());
+    let loaded = image(&ours, "WinDivert64.sys");
+    assert!(uses_driver(&loaded, &ours));
+    assert!(uses_driver(&loaded.replace("engines", "ENGINES"), &ours));
+    assert!(!uses_driver(&loaded, &other));
+    assert!(!uses_driver(&image(&ours, "WinDivert64.sys.old"), &ours));
+    assert!(!uses_driver("", &ours));
+}
+#[test]
+fn service_image_from_registry() {
+    // Present on every Windows installation; a missing service must read as empty.
+    assert!(service_image("Tcpip").to_lowercase().ends_with("tcpip.sys"));
+    assert_eq!(service_image("SuperDPI_No_Such_Service"), "");
 }

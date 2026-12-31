@@ -18,7 +18,7 @@ pub use engine::*;
 pub use native::*;
 use winreg::{
     RegKey,
-    enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE},
+    enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -115,6 +115,18 @@ fn loopback() {
     assert!(!local("localhost.example"))
 }
 #[test]
+fn removed_profile_falls_back() {
+    let id = |raw: &str| Settings::parse(raw).active_profile_id;
+    assert_eq!(
+        id(r#"{"active_profile_id":"goodbyedpi_removed"}"#),
+        "smart_autopilot_proxy"
+    );
+    assert_eq!(
+        id(r#"{"active_profile_id":"native_anticheat_proxy"}"#),
+        "native_anticheat_proxy"
+    );
+}
+#[test]
 fn mixed_settings() {
     let s = Settings::parse(
         r#"{"custom_domains":[null,"https://ABC.example/p"],"profile_scores":null,"game_guard_enabled":false,"auto_apply_doh":null}"#,

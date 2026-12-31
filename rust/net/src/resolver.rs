@@ -1,10 +1,9 @@
 use super::*;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, const_mutex};
 use std::{
     collections::VecDeque,
     net::Ipv4Addr,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
 };
 use tokio::io::ReadBuf;
@@ -126,10 +125,32 @@ const PROVIDERS: [Provider; 3] = [
     ("mozilla.cloudflare-dns.com", [172, 64, 41, 4]),
     ("doh.opendns.com", [146, 112, 41, 2]),
 ];
-static UNREACHABLE: AtomicBool = AtomicBool::new(false);
+/// Whether encrypted DNS answers. Lookups overlap, so one that started before
+/// the latest answer may not report an outage when it finally times out.
+struct Health(Mutex<(u64, bool)>);
+impl Health {
+    const fn new() -> Self {
+        Self(const_mutex((0, false)))
+    }
+    fn begin(&self) -> u64 {
+        self.0.lock().0
+    }
+    fn end(&self, began: u64, reached: bool) {
+        let mut state = self.0.lock();
+        if reached {
+            *state = (state.0 + 1, false)
+        } else if state.0 == began {
+            state.1 = true
+        }
+    }
+    fn down(&self) -> bool {
+        self.0.lock().1
+    }
+}
+static HEALTH: Health = Health::new();
 /// True while no encrypted DNS provider answers.
 pub fn dns_unreachable() -> bool {
-    UNREACHABLE.load(Ordering::Relaxed)
+    HEALTH.down()
 }
 /// Asks the providers in order and starts the next one early when the current one is slow.
 /// The flag tells whether any provider completed an exchange, whatever its answer was.
@@ -166,9 +187,10 @@ async fn hedge<F: Future<Output = io::Result<Vec<u8>>>>(
     (answer, reached)
 }
 pub async fn wire(q: &[u8], limit: Duration) -> Option<Vec<u8>> {
+    let began = HEALTH.begin();
     let (answer, reached) =
         hedge(q, limit, |(name, ip)| doh(name, (ip, 443).into(), q, limit)).await;
-    UNREACHABLE.store(!reached, Ordering::Relaxed);
+    HEALTH.end(began, reached);
     answer
 }
 #[derive(Default)]

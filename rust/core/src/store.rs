@@ -110,6 +110,8 @@ impl Settings {
             last_scan_summary,
             last_best_latency_ms
         );
+        // A profile can disappear between versions, like the GoodbyeDPI ones in 2.0.
+        s.active_profile_id = crate::profile(&s.active_profile_id).id.clone();
         if let Some(Value::Array(a)) = v.remove("custom_domains") {
             s.custom_domains = a.iter().filter_map(|x| domain(x.as_str()?)).collect();
         }

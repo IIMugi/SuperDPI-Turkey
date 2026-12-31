@@ -154,3 +154,17 @@ async fn refused_answer_still_means_reachable() {
     .await;
     assert!(answer.is_none() && reached);
 }
+#[test]
+fn late_failure_does_not_hide_a_newer_answer() {
+    let health = Health::new();
+    let (slow, quick) = (health.begin(), health.begin());
+    health.end(quick, true);
+    health.end(slow, false);
+    assert!(!health.down());
+    let next = health.begin();
+    health.end(next, false);
+    assert!(health.down());
+    let next = health.begin();
+    health.end(next, true);
+    assert!(!health.down());
+}
