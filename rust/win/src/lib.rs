@@ -223,6 +223,29 @@ fn cmd(exe: &str, args: &[&str], secs: u64) -> Result<String> {
 fn task(args: &[&str]) -> Result<String> {
     cmd("schtasks.exe", args, 30)
 }
+/// The elevated logon task must name the real file. A junction that points to
+/// Program Files today could be redirected later without administrator rights.
+fn startup_command(exe: &Path) -> Result<String> {
+    let real = exe.canonicalize()?;
+    let real = real.to_string_lossy();
+    let real = match real.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => real.trim_start_matches(r"\\?\").to_owned(),
+    };
+    Ok(format!("\"{real}\" --minimized --autostart-connect"))
+}
+#[test]
+fn startup_command_resolves_junctions() {
+    let temp = tempfile::tempdir().unwrap();
+    let (real, link) = (temp.path().join("Gerçek"), temp.path().join("link"));
+    fs::create_dir(&real).unwrap();
+    fs::write(real.join("app.exe"), b"").unwrap();
+    let paths = [link.to_str().unwrap(), real.to_str().unwrap()];
+    cmd("cmd.exe", &["/c", "mklink", "/J", paths[0], paths[1]], 10).unwrap();
+    let command = startup_command(&link.join("app.exe")).unwrap();
+    assert!(command.ends_with(r#"\Gerçek\app.exe" --minimized --autostart-connect"#));
+    assert!(!command.contains(r"\\?\") && !command.contains(r"\link\"));
+}
 fn task_exists(name: &str) -> bool {
     task(&["/Query", "/TN", name]).is_ok()
 }
@@ -267,12 +290,7 @@ impl Drop for Windows {
 }
 impl Machine for Windows {
     fn perform(&mut self, op: Action) -> Result<String> {
-        let command = || -> Result<String> {
-            Ok(format!(
-                "\"{}\" --minimized --autostart-connect",
-                std::env::current_exe()?.display()
-            ))
-        };
+        let command = || startup_command(&std::env::current_exe()?);
         match op {
             Action::ReadProxy => return Ok(serde_json::to_string(&proxy_config()?)?),
             Action::SetPac(port) => {
