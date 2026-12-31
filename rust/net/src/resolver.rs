@@ -4,6 +4,7 @@ use std::{
     collections::VecDeque,
     net::Ipv4Addr,
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
 };
 use tokio::io::ReadBuf;
@@ -65,11 +66,15 @@ impl AsyncWrite for FirstFlight {
         Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }
-async fn doh(addr: SocketAddr, q: &[u8], limit: Duration) -> io::Result<Vec<u8>> {
+async fn doh(
+    name: &'static str,
+    addr: SocketAddr,
+    q: &[u8],
+    limit: Duration,
+) -> io::Result<Vec<u8>> {
     let exchange = async {
         let tcp = TcpStream::connect(addr).await?;
         tcp.set_nodelay(true)?;
-        let name = "mozilla.cloudflare-dns.com";
         let mut tls = connector()
             .connect(
                 ServerName::try_from(name).map_err(|_| invalid())?,
@@ -114,31 +119,57 @@ async fn doh(addr: SocketAddr, q: &[u8], limit: Duration) -> io::Result<Vec<u8>>
     };
     timeout(limit, exchange).await?
 }
+type Provider = (&'static str, [u8; 4]);
+/// Every upstream is encrypted. There is deliberately no plaintext fallback.
+const PROVIDERS: [Provider; 3] = [
+    ("mozilla.cloudflare-dns.com", [162, 159, 61, 4]),
+    ("mozilla.cloudflare-dns.com", [172, 64, 41, 4]),
+    ("doh.opendns.com", [146, 112, 41, 2]),
+];
+static UNREACHABLE: AtomicBool = AtomicBool::new(false);
+/// True while no encrypted DNS provider answers.
+pub fn dns_unreachable() -> bool {
+    UNREACHABLE.load(Ordering::Relaxed)
+}
+/// Asks the providers in order and starts the next one early when the current one is slow.
+/// The flag tells whether any provider completed an exchange, whatever its answer was.
+async fn hedge<F: Future<Output = io::Result<Vec<u8>>>>(
+    q: &[u8],
+    limit: Duration,
+    ask: impl Fn(Provider) -> F,
+) -> (Option<Vec<u8>>, bool) {
+    use futures::{StreamExt, stream::FuturesUnordered};
+    let mut reached = false;
+    let answer = timeout(limit, async {
+        let mut rest = PROVIDERS.into_iter();
+        let mut running = FuturesUnordered::new();
+        loop {
+            if let Some(p) = rest.next() {
+                running.push(ask(p));
+            } else if running.is_empty() {
+                return None;
+            }
+            tokio::select! {
+                Some(reply) = running.next() => if let Ok(raw) = reply {
+                    reached = true;
+                    if dns::answer(q, &raw).is_some() {
+                        return Some(raw);
+                    }
+                },
+                _ = sleep(ms(700)), if rest.len() > 0 => (),
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    (answer, reached)
+}
 pub async fn wire(q: &[u8], limit: Duration) -> Option<Vec<u8>> {
-    for ip in [[162, 159, 61, 4], [172, 64, 41, 4]] {
-        if let Ok(raw) = doh((ip, 443).into(), q, limit).await
-            && dns::answer(q, &raw).is_some()
-        {
-            return Some(raw);
-        }
-    }
-    for ip in ["208.67.222.222", "208.67.220.220"] {
-        let round = async {
-            let sock = UdpSocket::bind("0.0.0.0:0").await?;
-            sock.connect((ip, 443)).await?;
-            sock.send(q).await?;
-            let mut b = vec![0; 65535];
-            let n = sock.recv(&mut b).await?;
-            b.truncate(n);
-            Ok::<_, io::Error>(b)
-        };
-        if let Ok(Ok(raw)) = timeout(ms(1500), round).await
-            && dns::answer(q, &raw).is_some()
-        {
-            return Some(raw);
-        }
-    }
-    None
+    let (answer, reached) =
+        hedge(q, limit, |(name, ip)| doh(name, (ip, 443).into(), q, limit)).await;
+    UNREACHABLE.store(!reached, Ordering::Relaxed);
+    answer
 }
 #[derive(Default)]
 struct Cache {
@@ -242,10 +273,9 @@ impl Resolver {
             .resolve(
                 &q,
                 async {
-                    let limit = ms(2800);
-                    timeout(limit, async {
+                    timeout(ms(2800), async {
                         let _permit = self.work.acquire().await.ok()?;
-                        wire(&q, limit).await
+                        wire(&q, ms(2600)).await
                     })
                     .await
                     .ok()

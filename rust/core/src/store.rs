@@ -146,6 +146,8 @@ pub enum Strategy {
     Fast,
     #[serde(rename = "MICRO_2B")]
     Micro,
+    #[serde(rename = "TLS_RECORD")]
+    Record,
 }
 #[derive(Default)]
 pub struct Routes {

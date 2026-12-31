@@ -382,6 +382,9 @@ impl App {
         if self.save_error || self.store.failed() {
             ui.colored_label(C::LIGHT_RED,"Ayarlar kaydedilemedi. config klasörünün yazma iznini ve JSON dosyalarını kontrol edin.");
         }
+        if self.active.is_some() && superdpi_net::dns_unreachable() {
+            ui.colored_label(C::LIGHT_RED,"Şifreli DNS sunucularına ulaşılamıyor. Site adresleri geçici olarak Windows'un DNS ayarından alınıyor.");
+        }
         if self.busy {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -405,11 +408,12 @@ impl App {
         rows.sort_by_key(|(_, s)| *s == Direct);
         let count = |st| rows.iter().filter(|(_, s)| *s == st).count();
         let totals = format!(
-            "Toplam Öğrenilen Site: {}    |    Normal: {}    |    Hızlı Bölme: {}    |    2-Bayt Mikro: {}",
+            "Toplam Öğrenilen Site: {}    |    Normal: {}    |    2-Bayt Mikro: {}    |    TLS Kayıt: {}    |    Hızlı: {}",
             rows.len(),
             count(Direct),
-            count(Fast),
-            count(Micro)
+            count(Micro),
+            count(Record),
+            count(Fast)
         );
         ui.horizontal(|ui| {
             ui.strong(totals);
@@ -430,6 +434,7 @@ impl App {
             );
             let items = [
                 (Micro, "2-Bayt Mikro Aşım (MICRO_2B)"),
+                (Record, "TLS Kayıt Bölme (TLS_RECORD)"),
                 (Fast, "Hızlı SNI Bölme (SPLIT_FAST)"),
                 (Direct, "Normal Geçir (DIRECT)"),
             ];
@@ -468,13 +473,14 @@ impl App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.add_sized(
-                                [ui.available_width() - 450., 26.],
+                                [ui.available_width() - 520., 26.],
                                 egui::Label::new(Text::new(h).strong()).truncate(),
                             );
                             let (title, color) = match s {
                                 Direct => ("NORMAL (Dokunulmadı)", GREEN),
                                 Fast => ("HIZLI SNI BÖLME", BLUE),
                                 Micro => ("2-BAYT MİKRO AŞIM", PURPLE),
+                                Record => ("TLS KAYIT BÖLME", PINK),
                             };
                             ui.add_sized(
                                 [174., 26.],
@@ -482,9 +488,12 @@ impl App {
                                     .fill(color)
                                     .sense(egui::Sense::hover()),
                             );
-                            for (mode, label) in
-                                [(Direct, "Normal"), (Fast, "Hızlı"), (Micro, "2B-Mikro")]
-                            {
+                            for (mode, label) in [
+                                (Direct, "Normal"),
+                                (Micro, "2B-Mikro"),
+                                (Record, "Kayıt"),
+                                (Fast, "Hızlı"),
+                            ] {
                                 if btn(ui, label, GRAY, 61., 26.) {
                                     self.store.edit(|r| r.record(h, mode))
                                 }

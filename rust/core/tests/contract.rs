@@ -32,6 +32,28 @@ fn sni_split() {
     )
 }
 #[test]
+fn record_split() {
+    let mut v = hello("test.example");
+    let end = v.len();
+    v.extend(b"tail");
+    let out = tls::parts(&v, Record).concat();
+    // Rejoin the records the way a server does.
+    let (mut rest, mut body, mut records) = (&out[..], vec![], 0);
+    while rest.starts_with(&[22, 3, 1]) {
+        let n = u16::from_be_bytes([rest[3], rest[4]]) as usize;
+        assert!(n > 0);
+        assert!(!rest[5..5 + n].windows(12).any(|w| w == b"test.example"));
+        body.extend_from_slice(&rest[5..5 + n]);
+        rest = &rest[5 + n..];
+        records += 1;
+    }
+    assert_eq!((records, rest), (2, &b"tail"[..]));
+    assert_eq!(body, v[5..end]);
+    // Nothing to hide, nothing to change.
+    let short = hello("a.b");
+    assert_eq!(tls::parts(&short, Record).concat(), short);
+}
+#[test]
 fn odd_micro() {
     let mut v = hello(&"x".repeat(140));
     assert_eq!(tls::sni(&v).unwrap().end, 201);
@@ -52,6 +74,7 @@ proptest! {
         for mode in [Fast,Micro,Direct] {
             prop_assert_eq!(tls::parts(&blob,mode).concat(),&blob[..]);
         }
+        tls::parts(&blob,Record);
         tls::fake(&blob,"x.example");
         dns::answer(&blob,&blob);
         http::parse(&blob,1).ok();
@@ -296,10 +319,11 @@ fn on_disk_compatibility() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
     let file = p.join("learned_domains.json");
-    fs::write(&file,r#"{"a.example":"SPLIT_FAST","b.example":"MICRO_2B","c.example":"DIRECT","new.example":"FUTURE","null.example":null}"#).unwrap();
+    fs::write(&file,r#"{"a.example":"SPLIT_FAST","b.example":"MICRO_2B","c.example":"DIRECT","d.example":"TLS_RECORD","new.example":"FUTURE","null.example":null}"#).unwrap();
     let store = Store::open(p);
     assert_eq!(store.get("www.a.example"), Some(Fast));
     assert_eq!(store.get("b.example"), Some(Micro));
+    assert_eq!(store.get("d.example"), Some(Record));
     store.edit(|r| r.stage("a.example", Micro));
     store.edit(|r| r.record("d.example", Direct));
     store.flush().unwrap();

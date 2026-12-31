@@ -51,3 +51,42 @@ async fn live_routes() {
 async fn live_resolve() {
     assert!(!Resolver::default().ips("www.roblox.com").await.is_empty());
 }
+/// A remembered strategy that stops working is replaced, so an unchanged route proves it worked.
+#[tokio::test]
+async fn live_each_strategy() {
+    let hosts = [
+        "discord.com",
+        "www.wattpad.com",
+        "pastebin.com",
+        "www.roblox.com",
+    ];
+    for mode in [Strategy::Micro, Strategy::Record] {
+        let store = Arc::new(Store::memory());
+        for h in hosts {
+            store.edit(|r| r.record(h, mode));
+        }
+        let p = Proxy::start(0, store.clone(), true, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        let results = probe_all(hosts.map(Into::into).into(), Some(p.addr.port()), false).await;
+        p.stop().await;
+        for (h, r) in hosts.iter().zip(&results) {
+            println!(
+                "{mode:?} {h} {:?} {} ms -> {:?}",
+                r.code,
+                r.elapsed,
+                store.get(h)
+            );
+            assert!(r.code.is_some());
+            assert_eq!(store.get(h), Some(mode));
+        }
+    }
+}
+#[tokio::test]
+async fn live_encrypted_dns() {
+    let start = tokio::time::Instant::now();
+    let q = dns::query("discord.com").unwrap();
+    assert!(wire(&q, Duration::from_secs(3)).await.is_some());
+    assert!(!dns_unreachable());
+    println!("DoH {} ms", start.elapsed().as_millis());
+}

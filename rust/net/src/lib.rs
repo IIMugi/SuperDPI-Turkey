@@ -18,7 +18,7 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 mod resolver;
-pub use resolver::{Forwarder, Resolver, wire};
+pub use resolver::{Forwarder, Resolver, dns_unreachable, wire};
 mod strategy;
 #[cfg(test)]
 use strategy::classify;

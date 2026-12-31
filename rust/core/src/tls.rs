@@ -1,5 +1,5 @@
 use crate::{Strategy, local};
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 use x509_parser::prelude::*;
 fn take<'a>(s: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     let (v, r) = s.split_at_checked(n)?;
@@ -38,26 +38,42 @@ pub fn sni(input: &[u8]) -> Option<Range<usize>> {
     }
     None
 }
-pub fn parts(v: &[u8], s: Strategy) -> Vec<&[u8]> {
+/// Rewrites the ClientHello as two TLS records that divide the server name.
+/// Record framing is outside the handshake transcript, so the server hashes the same bytes.
+fn split_record(v: &[u8]) -> Option<Vec<u8>> {
+    let name = sni(v).filter(|r| r.len() >= 4)?;
+    let mid = name.start + name.len() / 2;
+    let end = 5 + u16::from_be_bytes([v[3], v[4]]) as usize;
+    let mut out = Vec::with_capacity(v.len() + 5);
+    for body in [&v[5..mid], v.get(mid..end)?] {
+        out.extend_from_slice(&v[..3]);
+        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        out.extend_from_slice(body);
+    }
+    out.extend_from_slice(&v[end..]);
+    Some(out)
+}
+pub fn parts(v: &[u8], s: Strategy) -> Vec<Cow<'_, [u8]>> {
     if !v.starts_with(&[22, 3]) || v.len() < 6 {
-        return vec![v];
+        return vec![v.into()];
     }
     match s {
         Strategy::Fast if v.len() >= 43 && v[5] == 1 => {
             let mid = sni(v)
                 .filter(|r| r.len() >= 4)
                 .map_or(17, |r| r.start + r.len() / 2);
-            vec![&v[..2], &v[2..mid], &v[mid..]]
+            vec![v[..2].into(), v[2..mid].into(), v[mid..].into()]
         }
         Strategy::Micro => {
             let end = (sni(v).map_or(240, |r| r.end) + 4).max(200).min(v.len());
-            let mut a: Vec<_> = v[..end].chunks(2).collect();
+            let mut a: Vec<_> = v[..end].chunks(2).map(Cow::from).collect();
             if end < v.len() {
-                a.push(&v[end..])
+                a.push(v[end..].into())
             }
             a
         }
-        _ => vec![v],
+        Strategy::Record => vec![split_record(v).map_or(v.into(), Cow::from)],
+        _ => vec![v.into()],
     }
 }
 fn matches(pattern: &str, h: &str) -> bool {

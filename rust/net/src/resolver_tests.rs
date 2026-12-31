@@ -84,7 +84,7 @@ async fn total_deadline() {
         }
     });
     assert!(
-        timeout(ms(500), doh(a, &[], ms(110)))
+        timeout(ms(500), doh("dns.example", a, &[], ms(110)))
             .await
             .unwrap()
             .is_err()
@@ -101,4 +101,56 @@ async fn separate_work() {
             .unwrap()
             .is_ok()
     );
+}
+fn reply(q: &[u8]) -> Vec<u8> {
+    let mut raw = q.to_vec();
+    raw[2] |= 128;
+    raw
+}
+#[tokio::test(start_paused = true)]
+async fn slow_provider_is_hedged() {
+    let q = dns::query("a.example").unwrap();
+    let start = Instant::now();
+    let (answer, reached) = hedge(&q, ms(2600), |(name, _)| {
+        let raw = reply(&q);
+        async move {
+            if name == "doh.opendns.com" {
+                Ok(raw)
+            } else {
+                std::future::pending().await
+            }
+        }
+    })
+    .await;
+    assert!(answer.is_some() && reached);
+    assert_eq!(start.elapsed(), ms(1400));
+}
+#[tokio::test(start_paused = true)]
+async fn dead_providers_fail_without_waiting() {
+    let q = dns::query("a.example").unwrap();
+    let asked = std::cell::RefCell::new(vec![]);
+    let start = Instant::now();
+    let (answer, reached) = hedge(&q, ms(2600), |p| {
+        asked.borrow_mut().push(p);
+        async { Err(io::ErrorKind::ConnectionReset.into()) }
+    })
+    .await;
+    assert!(answer.is_none() && !reached);
+    assert_eq!(asked.into_inner(), PROVIDERS);
+    assert_eq!(start.elapsed(), ms(0));
+    // A stalled network ends at the shared deadline, not once per provider.
+    let start = Instant::now();
+    let (answer, reached) = hedge(&q, ms(2600), |_| std::future::pending()).await;
+    assert!(answer.is_none() && !reached);
+    assert_eq!(start.elapsed(), ms(2600));
+}
+#[tokio::test(start_paused = true)]
+async fn refused_answer_still_means_reachable() {
+    let q = dns::query("a.example").unwrap();
+    let (answer, reached) = hedge(&q, ms(2600), |_| {
+        let raw = dns::servfail(&q);
+        async move { Ok(raw) }
+    })
+    .await;
+    assert!(answer.is_none() && reached);
 }

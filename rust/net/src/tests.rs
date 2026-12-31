@@ -87,7 +87,8 @@ async fn discovery_isolation() {
         s.learn("www.a.example", |_, _| async { Ok(()) })
     );
     assert!(a.is_err() && b.is_err() && c.is_ok());
-    assert_eq!(n.load(Ordering::Relaxed), 3);
+    // One shared discovery: DIRECT, MICRO_2B, TLS_RECORD, SPLIT_FAST.
+    assert_eq!(n.load(Ordering::Relaxed), 4);
     assert_eq!(s.learn("cdn.a.example", fail).await, Err("cooldown"));
     assert!(s.learn("a.example", |_, _| async { Ok(()) }).await.is_ok())
 }
@@ -131,4 +132,30 @@ async fn slow_only() {
         .await;
     assert_eq!(result, Ok(Direct));
     assert_eq!(s.store.get("slow.example"), Some(Direct));
+}
+
+#[tokio::test(start_paused = true)]
+async fn record_split_is_a_fallback() {
+    // (strategy that works, attempts expected before it)
+    for (works, expected) in [
+        (Micro, vec![Direct, Micro]),
+        (Record, vec![Direct, Micro, Record]),
+        (Fast, vec![Direct, Micro, Record, Fast]),
+    ] {
+        let (_d, s) = state();
+        let tried = Arc::new(Mutex::new(vec![]));
+        let log = tried.clone();
+        let result = s
+            .learn("a.example", move |st, _| {
+                let log = log.clone();
+                async move {
+                    log.lock().push(st);
+                    if st == works { Ok(st) } else { Err("rst") }
+                }
+            })
+            .await;
+        assert_eq!(result, Ok(works));
+        assert_eq!(*tried.lock(), expected);
+        assert_eq!(s.store.get("a.example"), Some(works));
+    }
 }

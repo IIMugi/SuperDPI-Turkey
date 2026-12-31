@@ -125,7 +125,7 @@ impl State {
         let _ = stream.set_nodelay(true);
         let sent = timeout(ms(4500), async {
             for (i, part) in tls::parts(hello, mode).into_iter().enumerate() {
-                stream.write_all(part).await?;
+                stream.write_all(&part).await?;
                 if mode == Fast {
                     sleep(ms(4)).await
                 } else if mode == Micro && i % 2 == 1 && part.len() <= 2 {
@@ -240,6 +240,7 @@ impl State {
                                     Direct => "DIRECT",
                                     Micro => "MICRO_2B",
                                     Fast => "SPLIT_FAST",
+                                    Record => "TLS_RECORD",
                                 },
                                 start.elapsed().as_millis(),
                             ))
@@ -323,10 +324,16 @@ impl State {
             | Err(why @ "connect_error")
             | Err(why @ "connect_refused")
             | Err(why @ "self_loop") => Err(why),
-            Err(why) => attempt(Fast, ms(1800))
-                .await
-                .map(|v| (v, Fast, false))
-                .map_err(|_| why),
+            // Some servers refuse a ClientHello that spans records, so this only
+            // runs once the plain TCP split has failed.
+            Err(why) => {
+                for (mode, limit) in [(Record, 2500), (Fast, 1800)] {
+                    if let Ok(v) = attempt(mode, ms(limit)).await {
+                        return Ok((v, mode, false));
+                    }
+                }
+                Err(why)
+            }
         }
     }
 }
