@@ -1,6 +1,6 @@
 #!/bin/sh
 # ==============================================================================
-# SuperDPI-Turkey v1.0 — OpenWrt Router Otomatik Zapret + DoH Yapılandırması
+# SuperDPI-Turkey — OpenWrt Router Otomatik Zapret + DoH Yapılandırması
 # ==============================================================================
 
 opkg update

@@ -76,7 +76,7 @@ fn tray(ctx: &egui::Context) -> Result<(TrayIcon, mpsc::Receiver<usize>)> {
     let menu = Menu::new();
     let mut ids = vec![];
     for name in [
-        "SuperDPI Hybrid'i Aç",
+        "SuperDPI-Turkey'i Aç",
         "Başlat / Durdur",
         "Otomatik Superonline Taraması",
         "Tamamen Çıkış Yap",
@@ -862,7 +862,11 @@ pub fn run(root: PathBuf, minimize: bool, auto: bool) -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "SuperDPI-Turkey v1.0.2 — Akıllı Oto-Pilot DPI & DoH Çözücü",
+        concat!(
+            "SuperDPI-Turkey v",
+            env!("CARGO_PKG_VERSION"),
+            " — Akıllı Oto-Pilot DPI & DoH Çözücü"
+        ),
         options,
         Box::new(move |cc| {
             let ctx = &cc.egui_ctx;
