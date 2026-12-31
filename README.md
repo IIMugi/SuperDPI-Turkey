@@ -21,7 +21,8 @@
   <a href="#%EF%B8%8F-nas%C4%B1l-%C3%A7al%C4%B1%C5%9F%C4%B1r">Nasıl çalışır</a> ·
   <a href="#-ekran-g%C3%B6r%C3%BCnt%C3%BCleri">Ekran görüntüleri</a> ·
   <a href="#-gizlilik">Gizlilik</a> ·
-  <a href="#-s%C4%B1k-sorulan-sorular">SSS</a>
+  <a href="#-s%C4%B1k-sorulan-sorular">SSS</a> ·
+  <a href="#-english">English</a>
 </p>
 
 <p align="center">
@@ -32,12 +33,13 @@
 
 ## ✨ Neler yapar?
 
-- **🧠 Akıllı Oto-Pilot** — Bir siteye ilk kez girdiğinde önce normal bağlantıyı dener. İSS engeline takılırsa tarayıcıya hata göstermeden *Hızlı SNI Bölme* ve *2-Bayt Mikro* yöntemlerini sırayla dener, işe yarayanı o site için hatırlar.
+- **🧠 Akıllı Oto-Pilot** — Bir siteye ilk kez girdiğinde önce normal bağlantıyı dener. İSS engeline takılırsa tarayıcıya hata göstermeden *2-Bayt Mikro*, *TLS Kayıt Bölme* ve *Hızlı SNI Bölme* yöntemlerini sırayla dener, işe yarayanı o site için hatırlar.
 - **🚫 Normal sitelere dokunmaz** — Instagram, YouTube, bankalar gibi engelsiz siteler doğrudan (`DIRECT`) geçer; hızlarına ve bağlantılarına müdahale edilmez.
 - **🔌 Sürücü şart değil** — Varsayılan mod tamamen kullanıcı alanında, yerel bir proxy olarak çalışır; yönetici izni ve çekirdek sürücüsü gerekmez.
-- **🔐 Parçalı-TLS DoH** — DNS sorgularını Cloudflare'e şifreli (DoH) gönderir; TLS el sıkışmasını parçalayarak DoH bağlantısının kendisinin engellenmesini de aşar.
+- **🔐 Parçalı-TLS DoH** — DNS sorgularını Cloudflare'e, o yanıt vermezse OpenDNS'e şifreli (DoH) gönderir; TLS el sıkışmasını parçalayarak DoH bağlantısının kendisinin engellenmesini de aşar. Şifreli DNS'e hiç ulaşılamazsa bunu ekranda söyler.
 - **🎮 Oyun Koruması** — Valorant (Vanguard), FACEIT, EasyAntiCheat gibi anti-cheat yazılımları açıldığında WinDivert sürücüsünü kapatıp sürücüsüz moda geçer.
 - **🎙️ Discord ses desteği** — İsteğe bağlı *Oto-Pilot Pro* profili, web trafiğini Oto-Pilot'a bırakırken yalnızca Discord ses paketleri (UDP) için Zapret çalıştırır.
+- **🦀 Tek dosya, kurulumsuz** — Rust ile yazılmıştır; Python, .NET veya başka bir çalışma zamanı istemez.
 - **📡 Modem aktarıcı** — Öğrenilen siteleri Keenetic (Entware) ve OpenWrt için hazır kurulum betiğine çevirir; evdeki telefon, TV ve konsollar da faydalanır.
 
 ## 🆚 Klasik `.cmd` betiklerinden farkı
@@ -45,7 +47,7 @@
 | | Klasik GoodbyeDPI / Zapret betiği | SuperDPI-Turkey |
 | :--- | :--- | :--- |
 | **Engelsiz siteler** | Tüm trafik bölünür, bazı sitelerde kopma olabilir | Doğrudan geçer, müdahale yok |
-| **Yeni engelli site** | Tek sabit parametre | Normal → Hızlı Bölme → 2-Bayt Mikro sırasıyla dener, öğrenir |
+| **Yeni engelli site** | Tek sabit parametre | Normal → 2-Bayt Mikro → TLS Kayıt → Hızlı Bölme sırasıyla dener, öğrenir |
 | **Sahte paket (`md5sig`)** | Bazı sunucularda `ERR_SSL_PROTOCOL_ERROR` | Varsayılan modda sahte paket yok |
 | **DNS engeli** | Ayrı ayar gerekir | Gömülü Parçalı-TLS DoH |
 | **Anti-cheat oyunlar** | WinDivert çakışabilir | Oyun açılınca otomatik sürücüsüz mod |
@@ -61,13 +63,15 @@ flowchart LR
     C -->|Evet| D[Öğrenilen yöntemle bağlan]
     C -->|Hayır| E[Normal bağlantı dene]
     E -->|Açıldı| F[DIRECT olarak kaydet]
-    E -->|DPI engeli| G[Hızlı SNI Bölme]
+    E -->|DPI engeli| G[2-Bayt Mikro Bölme]
     G -->|Açıldı| I[Yöntemi kaydet]
-    G -->|Olmadı| H[2-Bayt Mikro Bölme]
+    G -->|Olmadı| H[TLS Kayıt Bölme]
     H -->|Açıldı| I
+    H -->|Olmadı| J[Hızlı SNI Bölme]
+    J -->|Açıldı| I
 ```
 
-DPI cihazları, HTTPS bağlantısının başındaki TLS *ClientHello* paketinde açık yazan site adını (SNI) okuyarak engeller. SuperDPI bu paketi küçük TCP parçalarına bölerek gönderir; sunucu parçaları birleştirip normal şekilde yanıt verir, ama tek parçaya bakan DPI site adını göremez. Şifreleme bozulmaz, sahte paket gönderilmez.
+DPI cihazları, HTTPS bağlantısının başındaki TLS *ClientHello* paketinde açık yazan site adını (SNI) okuyarak engeller. SuperDPI bu paketi küçük TCP parçalarına, gerekirse iki ayrı TLS kaydına bölerek gönderir; sunucu parçaları birleştirip normal şekilde yanıt verir, ama tek parçaya bakan DPI site adını göremez. Şifreleme bozulmaz, sahte paket gönderilmez.
 
 Sistem proxy'si doğrudan değil, `PROXY 127.0.0.1:8881; DIRECT` döndüren bir **PAC dosyası** üzerinden ayarlanır. Böylece uygulama çalışmıyorsa tarayıcılar normal bağlantıya geri döner.
 
@@ -86,17 +90,19 @@ Sistem proxy'si doğrudan değil, `PROXY 127.0.0.1:8881; DIRECT` döndüren bir 
 
 ## 📦 Kurulum
 
-### Hazır sürüm (önerilen — Python gerekmez)
+### Hazır sürüm (önerilen)
 
-1. [**Releases**](https://github.com/IIMugi/SuperDPI-Turkey/releases/latest) sayfasından `SuperDPI-Turkey-v1.0.1-win64-Portable.zip` dosyasını indirip bir klasöre çıkarın.
+1. [**Releases**](https://github.com/IIMugi/SuperDPI-Turkey/releases/latest) sayfasından `SuperDPI-Turkey-v2.0.0-win64-Portable.zip` dosyasını indirip bir klasöre çıkarın.
 2. `SuperDPI-Turkey.exe` dosyasını çalıştırın.
 3. **▶ BAŞLAT** düğmesine basın. Hepsi bu.
 
 > [!NOTE]
 > Uygulama dijital olarak imzalı olmadığı için Windows SmartScreen *"Windows bilgisayarınızı korudu"* uyarısı gösterebilir. **Ek bilgi → Yine de çalıştır** ile açabilirsiniz. İndirdiğiniz dosyanın değiştirilmediğini, sürümle gelen `SHA256SUMS.txt` ile karşılaştırarak doğrulayabilirsiniz:
 > ```powershell
-> Get-FileHash .\SuperDPI-Turkey-v1.0.1-win64-Portable.zip -Algorithm SHA256
+> Get-FileHash .\SuperDPI-Turkey-v2.0.0-win64-Portable.zip -Algorithm SHA256
 > ```
+
+1.x sürümünden geçiyorsanız eski klasördeki `config` klasörünü yeni `SuperDPI-Turkey.exe` dosyasının yanına kopyalayın; öğrenilen siteler ve ayarlar korunur.
 
 Discord masaüstü ses odaları için üstteki **Yönetici Olarak Yeniden Başlat** düğmesine basıp *Akıllı Oto-Pilot Pro + Discord Ses UDP* profilini seçin.
 
@@ -104,23 +110,22 @@ Discord masaüstü ses odaları için üstteki **Yönetici Olarak Yeniden Başla
 
 ```powershell
 git clone https://github.com/IIMugi/SuperDPI-Turkey.git
-cd SuperDPI-Turkey
-uv sync
-uv run python -m superdpi
+cd SuperDPI-Turkey/rust
+cargo run --release
 
-# Testler
-uv run pytest -k "not live"
-
-# Taşınabilir .exe paketi
-uv run python build_exe.py
+# Testler (ağ gerektirmez)
+cargo test --workspace
 ```
 
-Gereksinimler: Windows 10/11, [uv](https://docs.astral.sh/uv/), Python 3.12.
+Taşınabilir dosya `rust/target/x86_64-pc-windows-msvc/release/SuperDPI-Turkey.exe` olarak çıkar.
+
+Gereksinimler: Windows 10/11, [Rust](https://rustup.rs/) 1.95 veya üstü, Visual Studio C++ Build Tools. Mimari notları [`rust/ARCHITECTURE.md`](rust/ARCHITECTURE.md) dosyasındadır. Eski Python sürümü git geçmişinde ve [v1.0.1](https://github.com/IIMugi/SuperDPI-Turkey/releases/tag/v1.0.1) etiketinde durur.
 
 ## 🔄 Kapatma ve geri alma
 
 - Pencerenin **X** düğmesi uygulamayı sistem tepsisine küçültür. Tamamen kapatmak için tepsi simgesine sağ tıklayıp **Tamamen Çıkış Yap**'ı seçin; proxy ayarı, motorlar ve DNS kalkanı geri alınır.
 - **DNS kalkanı** uygulanmadan önce bağdaştırıcıların DNS ayarları (statik adresler dahil) yedeklenir ve çıkışta geri yüklenir. Uygulama çökerse bir sonraki açılışta, bilgisayar yeniden başlatılırsa açılışta çalışan tek seferlik bir görevle geri alınır.
+- Kalkan açıkken Windows'a yedek DNS olarak şifresiz `8.8.8.8` de yazılır. Uygulama çökerse internetiniz kesilmez; karşılığında, şifreli DNS yanıt vermezse Windows bu yedeğe geçebilir.
 - Uygulama Görev Yöneticisi'nden zorla kapatılırsa internet kesilmez; ancak PAC ayarı kaldığı için tarayıcıda ilk istekler birkaç saniye gecikebilir. Uygulamayı açıp **Tamamen Çıkış** ile kapatmak bunu temizler.
 
 ## 🔒 Gizlilik
@@ -128,7 +133,8 @@ Gereksinimler: Windows 10/11, [uv](https://docs.astral.sh/uv/), Python 3.12.
 - Öğrenilen siteler (`config/learned_domains.json`, `config/auto_blocked_hosts.txt`) **yalnızca bilgisayarınızda** kalır, hiçbir yere gönderilmez.
 - Hesap, telemetri veya analitik yoktur.
 - Açılışta İSS adını göstermek için `ipinfo.io` adresine tek bir HTTPS isteği gider (servis IP adresinizi doğal olarak görür). İstemiyorsanız **Sistem & Oyun Koruması** sekmesinden kapatabilirsiniz.
-- DoH sorguları Cloudflare'e (`mozilla.cloudflare-dns.com`) gider.
+- DoH sorguları Cloudflare'e (`mozilla.cloudflare-dns.com`), o yanıt vermezse Cisco OpenDNS'e (`doh.opendns.com`) gider. Normal açılan sitelerin adresleri ise Windows'un kendi DNS'inden sorulur; şifreli DNS'e ulaşılamadığında engelli siteler için de bu yola düşülür ve ekranda uyarı çıkar.
+- Çekirdek motor dosyaları ilk kullanımda GitHub'dan indirilir.
 
 ## 🛡️ Güvenlik
 
@@ -148,7 +154,7 @@ Trafiğiniz başka bir ülkedeki sunucuya gitmez; bağlantı doğrudan sitenin k
 <details>
 <summary><b>Bir site hâlâ açılmıyor, ne yapmalıyım?</b></summary>
 
-**Öğrenilen Siteler** sekmesinde siteyi bulup **Hızlı** veya **2B-Mikro** düğmesiyle yöntemini elle değiştirin. Olmazsa **DNS & Test** sekmesinden İSS DNS zehirlenmesini kontrol edin. Hâlâ açılmıyorsa bir [issue](https://github.com/IIMugi/SuperDPI-Turkey/issues) açabilirsiniz (site adı ve İSS'nizi yazmanız yeterli).
+**Öğrenilen Siteler** sekmesinde siteyi bulup **2B-Mikro**, **Kayıt** veya **Hızlı** düğmesiyle yöntemini elle değiştirin. Olmazsa **DNS & Test** sekmesinden İSS DNS zehirlenmesini kontrol edin. Hâlâ açılmıyorsa bir [issue](https://github.com/IIMugi/SuperDPI-Turkey/issues) açabilirsiniz (site adı ve İSS'nizi yazmanız yeterli).
 </details>
 
 <details>
@@ -170,6 +176,18 @@ Bu yazılım eğitim, araştırma ve kişisel kullanım amacıyla, **olduğu gib
 ## 🙏 Teşekkür
 
 SuperDPI-Turkey; [GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI) (ValdikSS), [GoodbyeDPI-Turkey](https://github.com/cagritaskn/GoodbyeDPI-Turkey) (cagritaskn), [zapret](https://github.com/bol-van/zapret) (bol-van) ve [WinDivert](https://github.com/basil00/Divert) (basil00) projelerinin üzerine kurulmuştur. Ayrıntılar için [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## 🌍 English
+
+**SuperDPI-Turkey** is a portable Windows app that gets around DPI-based website blocking in Turkey without a VPN. It runs a local proxy on `127.0.0.1`, tries a normal connection first, and only touches sites that turn out to be blocked. For those it splits the TLS ClientHello so the filter cannot read the site name, then remembers the method that worked.
+
+- Methods, in order: direct, 2-byte TCP split, TLS record split, fast SNI split. No fake packets and no driver in the default mode.
+- DNS over HTTPS through Cloudflare, then OpenDNS. The app tells you when neither can be reached.
+- Optional Zapret and GoodbyeDPI profiles need administrator rights. Their files are downloaded from pinned versions and checked with SHA256.
+- No account, no telemetry. Learned sites stay on your computer.
+- Written in Rust as a single executable. The interface is in Turkish.
+
+**Install:** download the zip from [Releases](https://github.com/IIMugi/SuperDPI-Turkey/releases/latest), extract it, run `SuperDPI-Turkey.exe` and press **▶ BAŞLAT** (Start). The app is not code-signed, so SmartScreen may show a warning.
 
 ## 📄 Lisans
 

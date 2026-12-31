@@ -1,6 +1,6 @@
 # Python testleri ile Rust sınamalarının eşlemesi
 
-Kaynak 39eb67d, `tests/`. Parametreler ayrı sayılır. 96 satırın bazıları aynı Rust testinde birden çok örnekle sınanır. “Kısmi” işaretli satırlar, kapsamı veya uygulanma biçimi değişen kontrolleri gösterir. “Canlı” satırları ağ gerektirir. Gerçek sistem ayarı ve motor çalıştırma kapsam dışındadır.
+Python testleri 2.0.0 ile depodan kaldırıldı, `39eb67d` kaydında durur. Kaynak 39eb67d, `tests/`. Parametreler ayrı sayılır. 96 satırın bazıları aynı Rust testinde birden çok örnekle sınanır. “Kısmi” işaretli satırlar, kapsamı veya uygulanma biçimi değişen kontrolleri gösterir. “Canlı” satırları ağ gerektirir. Gerçek sistem ayarı ve motor çalıştırma kapsam dışındadır.
 
 ```powershell
 cd rust

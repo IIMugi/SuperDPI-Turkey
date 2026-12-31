@@ -1,5 +1,8 @@
 # SuperDPI-Turkey 1.0.2 davranış sözleşmesi
 
+> Python sürümünden Rust'a geçişte kullanılan sözleşmedir. Dosya ve satır numaraları `39eb67d` kaydındaki Python koduna aittir.
+> 2.0.0 iki yerde bilerek ayrılır. NET-04: MICRO sonrasında önce TLS_RECORD (2,5), sonra SPLIT_FAST (1,8) denenir. DNS-02: şifresiz OpenDNS (UDP 443) kaldırıldı, yerine DoH üzerinden OpenDNS geldi.
+
 Kaynak kökü `src/superdpi`, revizyon 39eb67d. Satırlar bu revizyona aittir. Süreler aksi yazılmadıkça saniye. Bu envanter Python'un fiilî davranışını tarif eder. Bilinen hata durumlarında Rust kararları ARCHITECTURE ve TEST-MAP içinde önceliklidir.
 
 ## Dosyalar ve yapılandırma

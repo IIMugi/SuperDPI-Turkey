@@ -3586,7 +3586,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "superdpi-app"
-version = "1.0.2"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3606,7 +3606,7 @@ dependencies = [
 
 [[package]]
 name = "superdpi-core"
-version = "1.0.2"
+version = "2.0.0"
 dependencies = [
  "hickory-proto",
  "parking_lot",
@@ -3619,7 +3619,7 @@ dependencies = [
 
 [[package]]
 name = "superdpi-net"
-version = "1.0.2"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "superdpi-win"
-version = "1.0.2"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "reqwest",

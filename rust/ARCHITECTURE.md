@@ -4,7 +4,7 @@
 
 - Dört crate. core güvenli ayrıştırıcılar, ayarlar, kurallar ve sabit uyum verisini taşır. net Tokio üzerinden soket ve TLS işlerini yürütür. win işletim sistemi sınırıdır. app komut satırını, durum geçişlerini ve Türkçe arayüzü yönetir. unsafe yalnız win içinde ve her kullanımın yaşam süresi gerekçesi yanında.
 - egui/eframe ve Glow seçildi. Koyu kartlar, anlık değişen listeler ve Türkçe metin tek exe içinde çizilebilir. Slint'in bildirimsel görünümü bu ekranda ikinci bir durum bağlama katmanı gerektirirdi. Tauri/WebView2 kurulu web çalışma zamanına bağlı kalacaktı. eframe için çalışan bir OpenGL sürücüsü gerekir. Windows'un Segoe UI yazı tipi varsa yüklenir, gömülü yazı tipi yedektir. Profil adlarından yalnız görüntüleme sırasında desteklenmeyen emoji önekleri kaldırılır. Durum noktası şekil olarak çizilir. Böylece gömülü yazı tipinde de görünür ve profil verisi değişmez.
-- Sürüm 1.0.2 veri uyumunu ifade eder. spec ekindeki sabit listeler ve komut vektörleri JSON olarak derlemeye gömülür. Yürütme sırasında Python veya Node çağrılmaz. Exe yanında config ve engines. Var olan geçerli kayıtları koru, geçici rotayı kalıcıların üstüne ayrı katmanda koy, yazma hatasını görünür yap. Disk işlemlerini tek yazıcıda birleştir.
+- Ayar ve öğrenilen site dosyaları 1.0.x ile uyumludur. spec ekindeki sabit listeler ve komut vektörleri JSON olarak derlemeye gömülür. Yürütme sırasında Python veya Node çağrılmaz. Exe yanında config ve engines. Var olan geçerli kayıtları koru, geçici rotayı kalıcıların üstüne ayrı katmanda koy, yazma hatasını görünür yap. Disk işlemlerini tek yazıcıda birleştir.
 - Tokio görev ömrü dinleyiciye bağlıdır. TCP kurulum ve ilk TLS yanıtı ayrı süreler alır. Tam hedefler birbirini bekletmez. X.509 görünür yaprak incelemesi sadece engel sezgisidir. Tarayıcı TLS doğrulamasına müdahale edilmez. DoH ve testler rustls ile kök doğrular. DNS paketi için hickory-proto kullanılır. Trafik kaydında yalnız doğrulanmış alan, sınırlı neden ve ms tutulur.
 - Sistem erişimi trait ile ayrılır. Kuru çalıştırma aynı planı sahte arka uçta gösterir. Öz sınama erken ayrılır ve geçici loopback portu dışında gerçek sistem kaynağı istemez. Normal açılışta tek örnek ve PAC sahipliği ayrı denetlenir. Başka manuel proxy veya PAC varsa üzerine yazılmaz. Temizlik yalnız tam URL ve kendi RunOnce değeriyle yapılır.
 - DNS işleminde önce yedek ve kurtarma güvencesi, ardından uygulama gelir. Kısmi hatada doğrulanmış geri dönüşten önce yedek silinmez. Kullanıcının düzenleyebileceği betik SYSTEM olarak çalıştırılmaz. Yüksek yetkili otomatik başlatma yalnız korunan dizinde. Otomatik toplu süreç sonlandırma yapılmaz. Kullanıcının kendi başlattığı başka bir uygulama kapatılmaz.
@@ -33,3 +33,9 @@ $exe = ".\target\x86_64-pc-windows-msvc\release\SuperDPI-Turkey.exe"
 ```
 
 MSVC x64 ve Windows SDK ile derlenir. Testler yönetici izni istemez. Yerel ölçüm kipi sistem proxy ayarını değiştirmez.
+
+## 2.0.0 ile değişenler
+
+- Sıra DIRECT, MICRO_2B, TLS_RECORD, SPLIT_FAST. TLS_RECORD, ClientHello'yu site adının ortasından iki TLS kaydına böler. Kayıt sınırları el sıkışma özetine girmediği için sunucu aynı baytları görür. Bazı sunucular bölünmüş ClientHello'yu reddeder, bu yüzden yalnız MICRO_2B başarısız olunca denenir.
+- DNS yalnız şifreli gider. Sıra Cloudflare (iki adres) ve OpenDNS, hepsi DoH. Yanıt 700 ms gecikirse sonraki sağlayıcı da sorulur. Hiçbiri yanıt vermezse arayüz bunu söyler. Vekil bu durumda Windows'un DNS'ini kullanır.
+- DNS kalkanı Windows'a ikinci sunucu olarak 8.8.8.8 yazar. Uygulama çökerse internet kesilmesin diyedir ve şifresizdir. Arayüz ve README bunu açıkça belirtir.
