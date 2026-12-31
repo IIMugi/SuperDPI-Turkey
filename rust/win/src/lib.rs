@@ -223,16 +223,15 @@ fn cmd(exe: &str, args: &[&str], secs: u64) -> Result<String> {
 fn task(args: &[&str]) -> Result<String> {
     cmd("schtasks.exe", args, 30)
 }
-/// The elevated logon task must name the real file. A junction that points to
-/// Program Files today could be redirected later without administrator rights.
-fn startup_command(exe: &Path) -> Result<String> {
-    let real = exe.canonicalize()?;
+/// Takes a resolved path. A junction that points to Program Files today could be
+/// redirected later without administrator rights.
+fn startup_command(real: &Path) -> String {
     let real = real.to_string_lossy();
     let real = match real.strip_prefix(r"\\?\UNC\") {
         Some(share) => format!(r"\\{share}"),
         None => real.trim_start_matches(r"\\?\").to_owned(),
     };
-    Ok(format!("\"{real}\" --minimized --autostart-connect"))
+    format!("\"{real}\" --minimized --autostart-connect")
 }
 #[test]
 fn startup_command_resolves_junctions() {
@@ -242,7 +241,7 @@ fn startup_command_resolves_junctions() {
     fs::write(real.join("app.exe"), b"").unwrap();
     let paths = [link.to_str().unwrap(), real.to_str().unwrap()];
     cmd("cmd.exe", &["/c", "mklink", "/J", paths[0], paths[1]], 10).unwrap();
-    let command = startup_command(&link.join("app.exe")).unwrap();
+    let command = startup_command(&link.join("app.exe").canonicalize().unwrap());
     assert!(command.ends_with(r#"\Gerçek\app.exe" --minimized --autostart-connect"#));
     assert!(!command.contains(r"\\?\") && !command.contains(r"\link\"));
 }
@@ -290,7 +289,7 @@ impl Drop for Windows {
 }
 impl Machine for Windows {
     fn perform(&mut self, op: Action) -> Result<String> {
-        let command = || startup_command(&std::env::current_exe()?);
+        let exe = || -> Result<PathBuf> { Ok(std::env::current_exe()?.canonicalize()?) };
         match op {
             Action::ReadProxy => return Ok(serde_json::to_string(&proxy_config()?)?),
             Action::SetPac(port) => {
@@ -324,13 +323,15 @@ impl Machine for Windows {
             Action::Apply(v6) => apply_dns(&self.backup(), v6)?,
             Action::Restore => return restore_dns(&self.backup()),
             Action::StartupTask(true) => {
-                ensure!(self.protected() && admin(), "Korunan klasör gerekli");
+                // Check and register the same resolved path.
+                let exe = exe()?;
+                ensure!(protected(&exe) && admin(), "Korunan klasör gerekli");
                 task(&[
                     "/Create",
                     "/TN",
                     TASK,
                     "/TR",
-                    &command()?,
+                    &startup_command(&exe),
                     "/SC",
                     "ONLOGON",
                     "/RL",
@@ -342,7 +343,10 @@ impl Machine for Windows {
             Action::Run(v) => set(
                 RUN,
                 "SuperDPI-Turkey",
-                v.then(command).transpose()?.as_deref(),
+                v.then(exe)
+                    .transpose()?
+                    .map(|exe| startup_command(&exe))
+                    .as_deref(),
             )?,
             Action::IsStartup => {
                 return Ok(if task_exists(TASK) && !self.protected() {
