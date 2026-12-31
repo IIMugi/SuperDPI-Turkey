@@ -234,6 +234,22 @@ fn startup_command(real: &Path) -> String {
     format!("\"{real}\" --minimized --autostart-connect")
 }
 #[test]
+fn program_files_check_does_not_follow_junctions() {
+    let temp = tempfile::tempdir().unwrap();
+    let link = temp.path().join("link");
+    let programs = std::env::var("ProgramFiles").unwrap();
+    let args = ["/c", "mklink", "/J", link.to_str().unwrap(), &programs];
+    cmd("cmd.exe", &args, 10).unwrap();
+    let seen = (
+        protected(&link),
+        in_program_files(&link),
+        in_program_files(&link.canonicalize().unwrap()),
+    );
+    // Drop the link itself first, so cleanup never meets Program Files.
+    fs::remove_dir(&link).unwrap();
+    assert_eq!(seen, (true, false, true));
+}
+#[test]
 fn startup_command_resolves_junctions() {
     let temp = tempfile::tempdir().unwrap();
     let (real, link) = (temp.path().join("Gerçek"), temp.path().join("link"));
@@ -325,7 +341,7 @@ impl Machine for Windows {
             Action::StartupTask(true) => {
                 // Check and register the same resolved path.
                 let exe = exe()?;
-                ensure!(protected(&exe) && admin(), "Korunan klasör gerekli");
+                ensure!(in_program_files(&exe) && admin(), "Korunan klasör gerekli");
                 task(&[
                     "/Create",
                     "/TN",

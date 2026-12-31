@@ -48,9 +48,12 @@ pub(crate) fn system_dir() -> Result<PathBuf> {
     Ok(String::from_utf16(&buf[..n])?.into())
 }
 pub(crate) fn protected(path: &Path) -> bool {
-    let Ok(real) = path.canonicalize() else {
-        return false;
-    };
+    path.canonicalize()
+        .is_ok_and(|real| in_program_files(&real))
+}
+/// Compares an already resolved path without touching the file system again,
+/// so the path that passes is the path the caller goes on to use.
+pub(crate) fn in_program_files(real: &Path) -> bool {
     [CSIDL_PROGRAM_FILES, CSIDL_PROGRAM_FILESX86]
         .iter()
         .any(|id| {
