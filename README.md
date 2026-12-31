@@ -29,6 +29,10 @@
   <img src="docs/screenshots/01-ogrenilen-siteler.png" alt="Öğrenilen Siteler ekranı" width="760">
 </p>
 
+<p align="center">
+  <b>İşinize yaradıysa sağ üstten bir ⭐ bırakın</b>, ihtiyacı olan başkaları da projeyi bulsun.
+</p>
+
 ---
 
 ## ✨ Neler yapar?
@@ -169,6 +173,14 @@ Varsayılan Oto-Pilot modu çekirdek sürücüsü kullanmaz. Çekirdek profiller
 **Sistem & Oyun Koruması** sekmesindeki *Windows Açılışında Otomatik Başlat* kutusunu işaretleyin. Sürücüsüz modda bunun için yönetici izni gerekmez.
 </details>
 
+## ⭐ Destek olun
+
+SuperDPI-Turkey ücretsizdir ve açık kaynaktır. Destek olmanın en kolay yolları:
+
+- Depoya **⭐ yıldız** verin.
+- Çalışmayan bir site veya hata bulursanız [**Issues**](https://github.com/IIMugi/SuperDPI-Turkey/issues) sayfasında yazın. İnternet sağlayıcınızı ve sitenin adını belirtmeniz yeterli; kişisel bilgi paylaşmayın.
+- İhtiyacı olan bir arkadaşınıza gönderin.
+
 ## ⚖️ Sorumluluk reddi
 
 Bu yazılım eğitim, araştırma ve kişisel kullanım amacıyla, **olduğu gibi** ve hiçbir garanti verilmeden sunulmaktadır. Kullanımından doğabilecek her türlü sonuç ve yerel mevzuata uygunluk **kullanıcının sorumluluğundadır**. Geliştiriciler; yazılımın kullanımından, kötüye kullanılmasından veya üçüncü parti hizmetlerde yaşanabilecek sorunlardan sorumlu tutulamaz. Bu proje hiçbir İSS, kurum veya oyun şirketiyle bağlantılı değildir.
@@ -188,6 +200,8 @@ SuperDPI-Turkey; [GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI) (ValdikSS)
 - Written in Rust as a single executable. The interface is in Turkish.
 
 **Install:** download the zip from [Releases](https://github.com/IIMugi/SuperDPI-Turkey/releases/latest), extract it, run `SuperDPI-Turkey.exe` and press **▶ BAŞLAT** (Start). The app is not code-signed, so SmartScreen may show a warning.
+
+If it helps you, please leave a ⭐ and report sites that do not open in [Issues](https://github.com/IIMugi/SuperDPI-Turkey/issues).
 
 ## 📄 Lisans
 
