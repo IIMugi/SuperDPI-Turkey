@@ -39,3 +39,5 @@ MSVC x64 ve Windows SDK ile derlenir. Testler yönetici izni istemez. Yerel öl�
 - Sıra DIRECT, MICRO_2B, TLS_RECORD, SPLIT_FAST. TLS_RECORD, ClientHello'yu site adının ortasından iki TLS kaydına böler. Kayıt sınırları el sıkışma özetine girmediği için sunucu aynı baytları görür. Bazı sunucular bölünmüş ClientHello'yu reddeder, bu yüzden yalnız MICRO_2B başarısız olunca denenir.
 - DNS yalnız şifreli gider. Sıra Cloudflare (iki adres) ve OpenDNS, hepsi DoH. Yanıt 700 ms gecikirse sonraki sağlayıcı da sorulur. Hiçbiri yanıt vermezse arayüz bunu söyler. Vekil bu durumda Windows'un DNS'ini kullanır.
 - DNS kalkanı Windows'a ikinci sunucu olarak 8.8.8.8 yazar. Uygulama çökerse internet kesilmesin diyedir ve şifresizdir. Arayüz ve README bunu açıkça belirtir.
+- GoodbyeDPI profilleri kaldırıldı. Ölçümde engelli sitelerin hiçbirini açmadılar ve DNS'i şifresiz yönlendiriyorlardı. Kalan Zapret profilleri 6 yerine çok sayıda noktadan böler. Aynı ölçümde 6 nokta 0/8, yeni ayarlar 8/8 verdi (tek hat, 2026-12-31).
+- Motor durunca, yüklü WinDivert sürücüsü bizim klasörümüzdense o da durdurulur. Başka programın sürücüsüne dokunulmaz.

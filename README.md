@@ -79,7 +79,7 @@ Sistem proxy'si doğrudan değil, `PROXY 127.0.0.1:8881; DIRECT` döndüren bir 
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/02-motor-stratejiler.png" alt="Motor ve stratejiler"><br><sub><b>Motor & Stratejiler</b> — günlük kullanım için Oto-Pilot, ileri kullanıcılar için Zapret / GoodbyeDPI profilleri</sub></td>
+    <td width="50%"><img src="docs/screenshots/02-motor-stratejiler.png" alt="Motor ve stratejiler"><br><sub><b>Motor & Stratejiler</b> — günlük kullanım için Oto-Pilot, ileri kullanıcılar için Zapret profilleri</sub></td>
     <td width="50%"><img src="docs/screenshots/03-dns-test.png" alt="DNS ve test"><br><sub><b>DNS & Test</b> — İSS DNS zehirlenmesi kontrolü, sistem geneli DoH kalkanı ve hızlı erişim testi</sub></td>
   </tr>
   <tr>
@@ -139,8 +139,8 @@ Gereksinimler: Windows 10/11, [Rust](https://rustup.rs/) 1.95 veya üstü, Visua
 ## 🛡️ Güvenlik
 
 - Yerel proxy yalnızca `127.0.0.1` üzerinde dinler; ağdaki başka cihazlara açık değildir.
-- İsteğe bağlı çekirdek motorlar (Zapret, GoodbyeDPI) **sabit sürümden** indirilir ve her dosya **SHA256** ile doğrulanır; hash tutmazsa kurulmaz ve çalıştırılmaz.
-- Çekirdek profilleri, Microsoft imzalı açık kaynak **WinDivert** sürücüsünü kullanır. Bazı antivirüsler WinDivert'i "RiskTool" olarak işaretleyebilir. Varsayılan Oto-Pilot modu sürücü kullanmaz.
+- İsteğe bağlı çekirdek motoru (Zapret) **sabit sürümden** indirilir ve her dosya **SHA256** ile doğrulanır; hash tutmazsa kurulmaz ve çalıştırılmaz.
+- Çekirdek profilleri, Microsoft imzalı açık kaynak **WinDivert** sürücüsünü kullanır. Bazı antivirüsler WinDivert'i "RiskTool" olarak işaretleyebilir. Varsayılan Oto-Pilot modu sürücü kullanmaz. Profil durdurulunca uygulama kendi yüklediği sürücüyü de kapatır.
 - Sürüm paketleri **GitHub Actions** üzerinde bu depodaki koddan derlenir ([`release.yml`](.github/workflows/release.yml)).
 
 ## ❓ Sık sorulan sorular
@@ -183,7 +183,7 @@ SuperDPI-Turkey; [GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI) (ValdikSS)
 
 - Methods, in order: direct, 2-byte TCP split, TLS record split, fast SNI split. No fake packets and no driver in the default mode.
 - DNS over HTTPS through Cloudflare, then OpenDNS. The app tells you when neither can be reached.
-- Optional Zapret and GoodbyeDPI profiles need administrator rights. Their files are downloaded from pinned versions and checked with SHA256.
+- Optional Zapret profiles need administrator rights. The engine is downloaded from a pinned version and checked with SHA256.
 - No account, no telemetry. Learned sites stay on your computer.
 - Written in Rust as a single executable. The interface is in Turkish.
 

@@ -39,7 +39,7 @@ NFQWS_TCP_PKT_OUT=9
 NFQWS_UDP_PKT_OUT=6
 NFQWS_OPT="
 --filter-tcp=80 --hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt --hostlist-auto=/opt/zapret/ipset/zapret-hosts-user.txt --hostcase --methodeol --dpi-desync=multidisorder --dpi-desync-split-pos=1,host+1,midsld --new
---filter-tcp=443 --hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt --hostlist-auto=/opt/zapret/ipset/zapret-hosts-user.txt --dpi-desync=multidisorder --dpi-desync-split-pos=1,sniext+1,host+1,sld+1,midsld,endsld-1 --new
+--filter-tcp=443 --hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt --hostlist-auto=/opt/zapret/ipset/zapret-hosts-user.txt --dpi-desync=multidisorder --dpi-desync-split-pos=1,sniext+1,host,host+1,host+2,host+3,host+4,host+5,host+6,host+7,host+8,host+9,host+10,host+11,host+12,host+13,host+14,host+15,host+16,host+17,host+18,host+19,host+20,host+21,host+22,host+23 --new
 --filter-udp=443 --hostlist=/opt/zapret/ipset/zapret-hosts-user.txt --dpi-desync=fake --dpi-desync-repeats=6 --new
 --filter-udp=50000-50099 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-repeats=2
 "

@@ -589,6 +589,11 @@ fn live_admin() {
             w.rt.block_on(probe_all(CONTROLS.map(str::to_owned).into(), port, false));
         let health = w.win.perform(Action::Health).is_ok();
         w.stop().unwrap();
+        let driver = std::process::Command::new("sc.exe")
+            .args(["query", "WinDivert"])
+            .output()
+            .unwrap();
+        println!("driver loaded after stop: {}", driver.status.success());
         let ok = |v: &[Probe]| v.iter().filter(|p| p.code.is_some()).count();
         println!(
             "PROFILE {} blocked {}/{} controls {}/{} alive {health} missed {:?}",

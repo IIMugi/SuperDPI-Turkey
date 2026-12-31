@@ -233,25 +233,15 @@ fn hybrid_failure() {
 fn integrity() {
     let data = manifest();
     assert_eq!(data["ZAPRET_COMMIT"].as_str().unwrap().len(), 40);
-    assert!(
-        data["GOODBYEDPI_ZIP_URL"]
-            .as_str()
-            .unwrap()
-            .contains(data["GOODBYEDPI_TAG"].as_str().unwrap())
-    );
-    for group in ["GOODBYEDPI_FILES", "ZAPRET_FILES"] {
-        for h in data[group].as_object().unwrap().values() {
-            assert_eq!(h.as_str().unwrap().len(), 64)
-        }
+    for h in data["ZAPRET_FILES"].as_object().unwrap().values() {
+        assert_eq!(h.as_str().unwrap().len(), 64)
     }
 }
 #[test]
 fn reject_tampered() {
-    for zap in [true, false] {
-        let d = tempfile::tempdir().unwrap();
-        assert!(install(d.path(), zap, |_| Ok(b"invalid".to_vec())).is_err());
-        assert_eq!(d.path().read_dir().unwrap().count(), 0)
-    }
+    let d = tempfile::tempdir().unwrap();
+    assert!(install(d.path(), |_| Ok(b"invalid".to_vec())).is_err());
+    assert_eq!(d.path().read_dir().unwrap().count(), 0)
 }
 #[test]
 fn staged() {

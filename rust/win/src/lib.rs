@@ -244,10 +244,14 @@ impl Windows {
         }
     }
     fn stop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
         for mut p in self.children.drain(..) {
             let _ = p.kill();
             let _ = p.wait();
         }
+        unload_driver(&self.root);
     }
     pub fn backup(&self) -> PathBuf {
         self.root.join("config/dns_backup.json")
@@ -382,7 +386,7 @@ impl Action {
             Self::Run(true)=> format!(r"HKCU\{RUN}\SuperDPI-Turkey = {start}"),
             Self::Run(false)=> format!(r"HKCU\{RUN}\SuperDPI-Turkey kaydını kaldır."),
             Self::Launch(id)=>format!("{} profilinin SHA256 değerlerini denetle. Başlatılacak komutlar {:#?}", id,profile(id).commands),
-            Self::Stop=> "Yalnız bu örneğin başlattığı motorları durdur.".into(),
+            Self::Stop=> "Yalnız bu örneğin başlattığı motorları ve yüklediği WinDivert sürücüsünü durdur.".into(),
             Self::Repair=> "Eksik veya değişmiş motorları geçici dizine indir, SHA256 denetiminden sonra kur.".into(),
             Self::Check=> "Motor dosyalarını doğrula.".into(),
             Self::Game=> "Süreç listesinde oyun ara.".into(),

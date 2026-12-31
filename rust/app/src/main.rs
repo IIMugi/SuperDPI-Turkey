@@ -99,7 +99,7 @@ fn isolated(dir: PathBuf, test: bool) -> Result<()> {
             let mut txt = String::new();
             tokio::time::timeout(Duration::from_secs(3), s.read_to_string(&mut txt)).await??;
             ensure!(txt.contains(&format!("PROXY {addr}; DIRECT")));
-            ensure!(superdpi_core::profiles().len() == 8 && store.snapshot().is_empty());
+            ensure!(superdpi_core::profiles().len() == 6 && store.snapshot().is_empty());
             ensure!(!dry()?.is_empty());
             Ok::<_, anyhow::Error>(())
         })

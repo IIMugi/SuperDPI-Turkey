@@ -262,10 +262,16 @@ fn nodata() {
 }
 #[test]
 fn profile_contract() {
-    assert_eq!(profiles().len(), 8);
+    assert_eq!(profiles().len(), 6);
+    // Settings from 1.x may name a removed profile.
+    assert_eq!(profile("gdpi_so_nativefrag").id, profiles()[0].id);
     for p in profiles() {
         assert!(p.uses_native_proxy || !p.commands.is_empty());
-        assert_eq!(p.requires_admin, !p.commands.is_empty())
+        assert_eq!(p.requires_admin, !p.commands.is_empty());
+        for arg in p.commands.iter().flat_map(|c| &c.args) {
+            // winws accepts at most 64 split positions.
+            assert!(arg.split(',').count() <= 64);
+        }
     }
     assert_eq!(profile("no").priority, 1)
 }

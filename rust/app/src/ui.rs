@@ -531,7 +531,6 @@ impl App {
                             "OTO-PİLOT" => PINK,
                             "HİBRİT" => PURPLE,
                             "ZAPRET" => BLUE,
-                            "GOODBYEDPI" => ORANGE,
                             _ => GREEN,
                         };
                         ui.add_sized(
@@ -759,14 +758,7 @@ impl App {
             {
                 self.send(Job::Cleanup)
             }
-            if btn(
-                ui,
-                "Resmi Zapret & GoodbyeDPI Motorlarını İndir / Onar",
-                GRAY,
-                w,
-                34.,
-            ) && !self.busy
-            {
+            if btn(ui, "Resmi Zapret Motorunu İndir / Onar", GRAY, w, 34.) && !self.busy {
                 self.send(Job::Repair)
             }
         });

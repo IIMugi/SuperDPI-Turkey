@@ -1,31 +1,17 @@
 use super::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{
-    io::{Cursor, Read},
-    sync::LazyLock,
-};
+use std::{io::Read, sync::LazyLock};
 pub fn manifest() -> &'static Value {
     static V: LazyLock<Value> = LazyLock::new(|| {
         serde_json::from_str(include_str!("../../core/data/manifest.json")).expect("manifest")
     });
     &V
 }
-fn files(z: bool) -> &'static serde_json::Map<String, Value> {
-    manifest()[if z {
-        "ZAPRET_FILES"
-    } else {
-        "GOODBYEDPI_FILES"
-    }]
-    .as_object()
-    .expect("files")
-}
-fn folder(z: bool) -> &'static str {
-    if z {
-        "engines/zapret"
-    } else {
-        "engines/goodbyedpi"
-    }
+const FOLDER: &str = "engines/zapret";
+const WINWS: &str = "engines/zapret/winws.exe";
+fn files() -> &'static serde_json::Map<String, Value> {
+    manifest()["ZAPRET_FILES"].as_object().expect("files")
 }
 fn hash(data: &[u8], expected: &str) -> Result<()> {
     ensure!(
@@ -38,88 +24,67 @@ pub fn verify(path: &Path, expected: &str) -> Result<()> {
     ensure!(path.metadata()?.len() <= 64 * 1024 * 1024);
     hash(&fs::read(path)?, expected)
 }
-fn verify_group(dir: &Path, z: bool) -> Result<()> {
-    for (file, expected) in files(z) {
+fn verify_all(dir: &Path) -> Result<()> {
+    for (file, expected) in files() {
         verify(&dir.join(file), expected.as_str().unwrap_or_default())?
     }
     Ok(())
 }
 pub fn check(root: &Path) -> Result<()> {
-    for z in [false, true] {
-        verify_group(&root.join(folder(z)), z)?
-    }
-    Ok(())
+    verify_all(&root.join(FOLDER))
 }
-pub fn install(target: &Path, z: bool, download: impl Fn(&str) -> Result<Vec<u8>>) -> Result<()> {
+pub fn install(target: &Path, download: impl Fn(&str) -> Result<Vec<u8>>) -> Result<()> {
     let parent = target
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Dizin gerekli"))?;
     fs::create_dir_all(parent)?;
     let temp = tempfile::tempdir_in(parent)?;
     let stage = temp.path().join("new");
-    let write = |rel: &str, b: &[u8]| -> Result<()> {
-        hash(b, files(z)[rel].as_str().unwrap_or_default())?;
-        let dest = stage.join(rel);
-        atomic(&dest, b)?;
-        Ok(())
-    };
-    if z {
-        let prefix = manifest()["ZAPRET_RAW_BASE"].as_str().expect("raw");
-        for rel in files(true).keys() {
-            write(rel, &download(&format!("{prefix}{rel}"))?)?
-        }
-    } else {
-        let data = download(manifest()["GOODBYEDPI_ZIP_URL"].as_str().expect("url"))?;
-        hash(
-            &data,
-            manifest()["GOODBYEDPI_ZIP_SHA256"]
-                .as_str()
-                .expect("digest"),
-        )?;
-        let mut zip = zip::ZipArchive::new(Cursor::new(data))?;
-        for rel in files(false).keys() {
-            let name = zip
-                .file_names()
-                .find(|n| *n == rel || n.ends_with(&format!("/{rel}")))
-                .ok_or_else(|| anyhow::anyhow!("Eksik motor dosyası"))?
-                .to_string();
-            let mut bytes = vec![];
-            zip.by_name(&name)?
-                .take(64 * 1024 * 1024)
-                .read_to_end(&mut bytes)?;
-            write(rel, &bytes)?;
-        }
+    let prefix = manifest()["ZAPRET_RAW_BASE"].as_str().expect("raw");
+    for (file, expected) in files() {
+        let bytes = download(&format!("{prefix}{file}"))?;
+        hash(&bytes, expected.as_str().unwrap_or_default())?;
+        atomic(&stage.join(file), &bytes)?;
     }
-    verify_group(&stage, z)?;
     fs::create_dir_all(target)?;
-    for file in files(z).keys() {
+    for file in files().keys() {
         atomic(&target.join(file), &fs::read(stage.join(file))?)?
     }
-    verify_group(target, z)
+    verify_all(target)
 }
 pub fn repair(root: &Path) -> Result<()> {
+    if check(root).is_ok() {
+        return Ok(());
+    }
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .https_only(true)
         .user_agent("SuperDPI-Turkey")
         .timeout(Duration::from_secs(60))
         .build()?;
-    for z in [false, true] {
-        let dir = root.join(folder(z));
-        if verify_group(&dir, z).is_err() {
-            install(&dir, z, |url| {
-                let mut b = vec![];
-                client
-                    .get(url)
-                    .send()?
-                    .error_for_status()?
-                    .take(64 * 1024 * 1024)
-                    .read_to_end(&mut b)?;
-                Ok(b)
-            })?
-        }
+    install(&root.join(FOLDER), |url| {
+        let mut b = vec![];
+        client
+            .get(url)
+            .send()?
+            .error_for_status()?
+            .take(64 * 1024 * 1024)
+            .read_to_end(&mut b)?;
+        Ok(b)
+    })
+}
+/// WinDivert stays loaded after winws exits and anti-cheat software may object to it.
+/// Another program's copy of the driver is left alone.
+pub(crate) fn unload_driver(root: &Path) {
+    let loaded = cmd("sc.exe", &["qc", "WinDivert"], 5).is_ok_and(|s| uses_driver(&s, root));
+    if loaded {
+        let _ = cmd("sc.exe", &["stop", "WinDivert"], 10);
     }
-    check(root)
+}
+fn uses_driver(config: &str, root: &Path) -> bool {
+    let ours = root.join(FOLDER).join("WinDivert64.sys");
+    let ours = ours.to_string_lossy().replace('/', "\\").to_lowercase();
+    config.to_lowercase().contains(&ours)
 }
 fn noninteractive(cmd: &mut Command) {
     cmd.creation_flags(0x08000000)
@@ -134,17 +99,12 @@ impl Windows {
         ensure!(p.id == id && p.requires_admin);
         let root = self.root.clone();
         superdpi_core::seed(&root.join("config"))?;
-        if !root.join("engines/zapret/winws.exe").exists()
-            || !root
-                .join("engines/goodbyedpi/x86_64/goodbyedpi.exe")
-                .exists()
-        {
+        if !root.join(WINWS).exists() {
             repair(&root)?
         }
+        check(&root)?;
         for spec in &p.commands {
-            let z = spec.executable == "engines/zapret/winws.exe";
-            ensure!(z || spec.executable == "engines/goodbyedpi/x86_64/goodbyedpi.exe");
-            verify_group(&root.join(folder(z)), z)?;
+            ensure!(spec.executable == WINWS);
             let mut cmd = Command::new(root.join(&spec.executable));
             for a in &spec.args {
                 if let Some((flag, path)) = a.split_once('=')
@@ -186,4 +146,11 @@ fn stderr_does_not_block() {
         .unwrap();
     assert!(child.stderr.is_none());
     assert!(child.wait().unwrap().success());
+}
+#[test]
+fn only_our_driver() {
+    let config = |p: &str| format!("BINARY_PATH_NAME   : \\??\\{p}\r\n");
+    let ours = config(r"C:\SUPERDPI\engines\zapret\WinDivert64.sys");
+    assert!(uses_driver(&ours, Path::new(r"C:\SuperDPI")));
+    assert!(!uses_driver(&ours, Path::new(r"C:\Other")));
 }
