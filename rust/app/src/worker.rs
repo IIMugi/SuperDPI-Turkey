@@ -29,7 +29,8 @@ pub enum Job {
     Quit,
 }
 pub enum Event {
-    Status(Option<String>),
+    /// Active profile and whether the DNS shield is on.
+    Status(Option<String>, bool),
     Log(String),
     Isp(String),
     Startup(bool),
@@ -399,7 +400,7 @@ impl Worker {
                     } else if quit {
                         break;
                     }
-                    self.send(Event::Status(self.active.clone()));
+                    self.send(Event::Status(self.active.clone(), self.forwarder.is_some()));
                     if !guard {
                         self.send(Event::Ready)
                     }
@@ -418,7 +419,7 @@ impl Worker {
                 if let Err(e) = self.health() {
                     self.send(Event::Message(e.to_string()))
                 }
-                self.send(Event::Status(self.active.clone()))
+                self.send(Event::Status(self.active.clone(), self.forwarder.is_some()))
             }
             if tick.elapsed() >= Duration::from_secs(10) {
                 tick = Instant::now();
@@ -528,4 +529,81 @@ pub fn start_worker(root: PathBuf, store: Arc<Store>, s: &Settings) -> Result<Ch
         cancel,
         _watcher: Some(w),
     })
+}
+
+/// Needs administrator rights and changes system DNS for a few seconds.
+/// Set SUPERDPI_TEST_ROOT to a copy of the app folder, never to the one in use.
+#[cfg(all(test, feature = "live-tests"))]
+#[test]
+#[ignore = "administrator test"]
+fn live_admin() {
+    use std::net::ToSocketAddrs;
+    let root = PathBuf::from(std::env::var_os("SUPERDPI_TEST_ROOT").expect("root"));
+    assert!(win::admin());
+    let (tx, rx) = mpsc::channel();
+    let mut w = Worker {
+        win: Windows::new(root),
+        rt: runtime().unwrap(),
+        proxy: None,
+        forwarder: None,
+        pac: Arc::default(),
+        active: None,
+        guard: true,
+        store: Arc::new(Store::memory()),
+        tx,
+        cancel: Arc::default(),
+    };
+    assert_eq!(
+        w.win.perform(Action::Game).unwrap(),
+        "",
+        "a game is running"
+    );
+    w.win.perform(Action::Check).unwrap();
+    let resolve = |h: &str| {
+        (h, 443)
+            .to_socket_addrs()
+            .map(|a| a.map(|a| a.ip().to_string()).collect::<Vec<_>>())
+    };
+    println!("DNS before {:?}", resolve("discord.com"));
+    let shield = w.apply();
+    println!(
+        "shield {shield:?} DNS during {:?}",
+        resolve("www.wattpad.com")
+    );
+    println!("clean {:?}", w.rt.block_on(check_dns("www.roblox.com")));
+    println!("restore {:?}", w.restore());
+    println!("DNS after {:?}", resolve("example.com"));
+    let sites: Vec<String> = superdpi_core::TARGETS[..4]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for p in profiles().iter().filter(|p| p.requires_admin) {
+        if let Err(e) = w.start(&p.id, false, false) {
+            println!("PROFILE {} start failed: {e}", p.id);
+            continue;
+        }
+        thread::sleep(Duration::from_millis(1200));
+        let port = w.port();
+        let rows = w.rt.block_on(probe_all(sites.clone(), port, true));
+        let controls =
+            w.rt.block_on(probe_all(CONTROLS.map(str::to_owned).into(), port, false));
+        let health = w.win.perform(Action::Health).is_ok();
+        w.stop().unwrap();
+        let ok = |v: &[Probe]| v.iter().filter(|p| p.code.is_some()).count();
+        println!(
+            "PROFILE {} blocked {}/{} controls {}/{} alive {health} missed {:?}",
+            p.id,
+            ok(&rows),
+            rows.len(),
+            ok(&controls),
+            controls.len(),
+            rows.iter()
+                .filter(|p| p.code.is_none())
+                .map(|p| &p.host)
+                .collect::<Vec<_>>()
+        );
+    }
+    w.win.perform(Action::Cleanup).unwrap();
+    drop(rx);
+    shield.unwrap();
 }

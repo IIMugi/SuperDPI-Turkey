@@ -143,6 +143,7 @@ struct App {
     tray_state: (bool, bool),
     tab: usize,
     active: Option<String>,
+    shield: bool,
     admin: bool,
     startup: bool,
     scan: bool,
@@ -213,7 +214,8 @@ impl App {
                 break;
             };
             match e {
-                Event::Status(id) => {
+                Event::Status(id, shield) => {
+                    self.shield = shield;
                     if let Some(id) = &id
                         && *id != self.s.active_profile_id
                         && !self.busy
@@ -382,7 +384,7 @@ impl App {
         if self.save_error || self.store.failed() {
             ui.colored_label(C::LIGHT_RED,"Ayarlar kaydedilemedi. config klasörünün yazma iznini ve JSON dosyalarını kontrol edin.");
         }
-        if self.active.is_some() && superdpi_net::dns_unreachable() {
+        if (self.active.is_some() || self.shield) && superdpi_net::dns_unreachable() {
             ui.colored_label(C::LIGHT_RED,"Şifreli DNS sunucularına ulaşılamıyor. Site adresleri geçici olarak Windows'un DNS ayarından alınıyor.");
         }
         if self.busy {
@@ -560,7 +562,7 @@ impl App {
         });
     }
     fn dns(&mut self, ui: &mut Ui) {
-        let desc = "Akıllı Oto-Pilot kendi içinde zaten gömülü Parçalı-TLS Cloudflare DoH kullanır (ek ayara gerek yoktur). Ancak çekirdek Zapret modları için sistem genelinde DNS kalkanını buradan yönetebilirsiniz.";
+        let desc = "Akıllı Oto-Pilot kendi içinde zaten gömülü Parçalı-TLS Cloudflare DoH kullanır (ek ayara gerek yoktur). Ancak çekirdek Zapret modları için sistem genelinde DNS kalkanını buradan yönetebilirsiniz. Kalkan açıkken Windows'ta yedek olarak şifresiz 8.8.8.8 de tanımlıdır: uygulama çökerse internetiniz kesilmez, ama şifreli DNS yanıt vermezse Windows bu yedeğe geçebilir.";
         let hint = "Test listesine özel site ekleyip 'Siteleri Test Et' butonuyla anlık erişimi doğrulayabilirsin.";
         ui.columns(2, |col| {
             card(CARD).show(&mut col[0], |ui| {
@@ -568,7 +570,9 @@ impl App {
                 muted(ui, desc);
                 ui.colored_label(
                     CYAN,
-                    if self.message.is_empty() {
+                    if self.message.is_empty() && self.shield {
+                        "Durum: DNS kalkanı açık."
+                    } else if self.message.is_empty() {
                         "Durum: Hazır."
                     } else {
                         &self.message
@@ -894,6 +898,7 @@ pub fn run(root: PathBuf, minimize: bool, auto: bool) -> Result<()> {
                 tray_state: (false, false),
                 tab: 0,
                 active: None,
+                shield: false,
                 admin: win::admin(),
                 startup: false,
                 scan: false,
@@ -977,6 +982,7 @@ fn check_tabs(ctx: &egui::Context) -> Result<()> {
         tray_state: (false, false),
         tab: 0,
         active: None,
+        shield: false,
         admin: false,
         startup: false,
         scan: false,
