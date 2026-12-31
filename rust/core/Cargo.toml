@@ -1,0 +1,16 @@
+[package]
+name = "superdpi-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+tempfile.workspace = true
+x509-parser = "0.18"
+hickory-proto = {version="0.25", default-features=false, features=["std"]}
+[dev-dependencies]
+proptest = "1"

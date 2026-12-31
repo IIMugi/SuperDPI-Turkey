@@ -1,14 +1,6 @@
-# Python & Sanal Ortam
-__pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-.pytest_cache/
-
 # Derleme Çıktıları
-build/
 dist/
-*.spec
+rust/target/
 
 # Üçüncü Parti Çekirdek Motorları (İlk çalıştırmada veya CI sırasında resmi kaynaktan indirilir)
 engines/

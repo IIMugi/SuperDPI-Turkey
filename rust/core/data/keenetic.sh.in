@@ -1,0 +1,60 @@
+#!/bin/sh
+# ==============================================================================
+# SuperDPI-Turkey — Keenetic (OPKG Entware) Otomatik Kurulum & Ayar Betiği
+# Tüm Ev Ağı (Telefon, TV, Konsol, PC) İçin Sıfır-SSL-Hatalı Akıllı Oto-Liste
+# ==============================================================================
+# ÖN HAZIRLIK (Keenetic Web Arayüzü - 192.168.1.1):
+# 1. Yönetim -> Sistem Ayarları -> Bileşen Seçenekleri:
+#    [x] Açık Paket Desteği (OPKG)  [x] DNS-over-HTTPS (DoH)  [x] DNS-over-TLS (DoT)
+# 2. İnternet -> Ethernet/Fiber Bağlantısı:
+#    [x] İSS'den gelen DNSv4 yoksay   [x] İSS'den gelen DNSv6 yoksay
+# 3. İnternet Güvenliği -> DNS Yapılandırması -> DoT/DoH Sunucusu Ekle:
+#    TLS (DoT): 1.1.1.1 (cloudflare-dns.com) ve 9.9.9.9 (dns.quad9.net)
+# ==============================================================================
+
+set -e
+echo "[1/4] Entware paket listesi guncelleniyor ve bagimliliklar kuruluyor..."
+opkg update
+opkg install curl ca-bundle iptables ipset kmod_ndms || true
+
+mkdir -p /opt/zapret/ipset
+
+echo "[2/4] Bilgisayarda kesfedilen engelli siteler aktariliyor ({len(b_list)} alan adi)..."
+cat << 'EOF' > /opt/zapret/ipset/zapret-hosts-user.txt
+{blocked_txt}
+EOF
+
+echo "[3/4] Sosyal medya / banka koruma listesi yaziliyor ({len(s_list)} alan adi)..."
+cat << 'EOF' > /opt/zapret/ipset/zapret-hosts-user-exclude.txt
+{safe_txt}
+EOF
+
+echo "[4/4] Superonline & Turkiye Sifir-SSL-Hatali nfqws parametreleri yaziliyor..."
+cat << 'EOF' > /opt/zapret/superdpi_nfqws_opts.conf
+# SuperDPI-Turkey Tarafindan Uretilmistir (md5sig icermez -> ERR_SSL_PROTOCOL_ERROR yapmaz!)
+NFQWS_ENABLE=1
+NFQWS_PORTS_TCP=80,443
+NFQWS_PORTS_UDP=443,50000-50099
+NFQWS_TCP_PKT_OUT=9
+NFQWS_UDP_PKT_OUT=6
+NFQWS_OPT="
+--filter-tcp=80 --hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt --hostlist-auto=/opt/zapret/ipset/zapret-hosts-user.txt --hostcase --methodeol --dpi-desync=multidisorder --dpi-desync-split-pos=1,host+1,midsld --new
+--filter-tcp=443 --hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt --hostlist-auto=/opt/zapret/ipset/zapret-hosts-user.txt --dpi-desync=multidisorder --dpi-desync-split-pos=1,sniext+1,host,host+1,host+2,host+3,host+4,host+5,host+6,host+7,host+8,host+9,host+10,host+11,host+12,host+13,host+14,host+15,host+16,host+17,host+18,host+19,host+20,host+21,host+22,host+23 --new
+--filter-udp=443 --hostlist=/opt/zapret/ipset/zapret-hosts-user.txt --dpi-desync=fake --dpi-desync-repeats=6 --new
+--filter-udp=50000-50099 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-repeats=2
+"
+EOF
+
+if [ -f /opt/zapret/config ]; then
+    cp /opt/zapret/config /opt/zapret/config.bak
+    echo "Mevcut /opt/zapret/config yedeklendi (/opt/zapret/config.bak)."
+fi
+
+if [ -x /opt/etc/init.d/S90zapret ]; then
+    /opt/etc/init.d/S90zapret restart
+    echo "Basarili! Zapret servisi yeni SuperDPI-Turkey kurallariyla yeniden baslatildi."
+else
+    echo "Not: Hazir listeler /opt/zapret/ altina yazildi. Zapret henüz kurulu degilse:"
+    echo 'Zapret kurulumunu resmi kaynaktan doğrulayın.'
+    echo "komutuyla kurup /opt/zapret/superdpi_nfqws_opts.conf ayarlarini kullanabilirsiniz."
+fi
